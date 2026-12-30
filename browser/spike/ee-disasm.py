@@ -3,7 +3,7 @@
 into portable C by hand. It prints text; it does not execute anything. Unknown encodings are
 shown as raw words rather than guessed.
 
-Usage: browser/spike/ee-disasm.py 0x1fa688 [count=24] [--elf build/rea/SCUS_971.99]
+Usage: browser/spike/ee-disasm.py 0x1fa688 [count=24] [--elf build/disc/SCUS_971.99]
        browser/spike/ee-disasm.py 0x250df8 [count] --level 0     (level program text, extracted by
                                                                   scripts/overlay-extract.py)
 """
@@ -221,7 +221,7 @@ def decode(word, pc):
 
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith('--')]
-    elf_path = 'build/rea/SCUS_971.99'
+    elf_path = 'build/disc/SCUS_971.99'
     for flag in ('--elf', '--level'):
         if flag in sys.argv:
             value = sys.argv[sys.argv.index(flag) + 1]

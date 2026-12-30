@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ratchet &amp; Clank</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%23e0a526' fill-rule='evenodd' d='M9 4h14l7 12-7 12H9L2 16zm7 6a6 6 0 1 0 0 12 6 6 0 0 0 0-12z'/%3E%3C/svg%3E">
+<style>
+  :root {
+    color-scheme: dark;
+    --ground: #15120e; --raised: #211c16; --line: rgb(255 232 196 / 12%);
+    --text: #eee6d8; --text-2: #b9ae9a; --text-3: #8c8270; --brass: #e0a526;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--ground); color: var(--text); font: 15px/1.5 "Avenir Next", "Segoe UI", system-ui, sans-serif; }
+  header, main { width: min(100% - 32px, calc((100vh - 128px) * 4 / 3)); min-width: min(100% - 32px, 480px); margin-inline: auto; }
+  header { display: flex; align-items: center; gap: 12px; height: 64px; }
+  header svg { width: 24px; height: 24px; flex: none; fill: var(--brass); }
+  h1 { margin: 0; font-size: 18px; font-weight: 600; }
+  header button { margin-left: auto; }
+  button, .pick {
+    border: 1px solid var(--line); border-radius: 8px; background: var(--raised); color: var(--text);
+    padding: 8px 16px; font: inherit; font-weight: 500; cursor: pointer; transition: background-color 120ms ease-out;
+  }
+  button:hover { background: #2c261e; }
+  .pick { display: inline-block; border-color: transparent; background: var(--brass); color: #1c1506; padding: 12px 24px; }
+  .pick:hover { background: #edb845; }
+  #disc { position: absolute; width: 1px; height: 1px; opacity: 0; }
+  button:focus-visible, #disc:focus-visible + .pick { outline: 2px solid var(--text); outline-offset: 2px; }
+
+  /* Three stacked layers: the PS2 picture up to the world pass (the sky), the world drawn by WebGL at
+     the display's resolution, and what the game draws over it (HUD, text, glass, smoke). */
+  #stage { position: relative; aspect-ratio: 4 / 3; background: #000; border-radius: 8px; overflow: hidden; }
+  #stage:fullscreen { width: min(100vw, calc(100vh * 4 / 3)); height: auto; margin: auto; border-radius: 0; }
+  #stage:fullscreen::backdrop { background: #000; }
+  #stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #world { visibility: hidden; }
+
+  #start { position: absolute; inset: 0; container-type: inline-size; display: grid; align-content: center; justify-items: start; gap: 16px; padding: clamp(24px, 7%, 80px); background: var(--raised); }
+  #start > :not(svg) { position: relative; }
+  #start svg { position: absolute; top: 50%; right: -22%; height: 116%; transform: translateY(-50%); }
+  @container (max-width: 640px) { #start svg { display: none; } }
+  #start h2 { margin: 0; max-width: 7ch; font-size: clamp(32px, 7vw, 68px); line-height: 1.1; font-weight: 600; text-wrap: balance; }
+  #start p { margin: 0 0 8px; max-width: 34ch; color: var(--text-2); }
+  #status { min-height: 24px; margin: 12px 0 0; color: var(--text-2); font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+  #controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); gap: 0 48px; margin: 24px 0 48px; padding: 0; list-style: none; }
+  #controls li { display: grid; grid-template-columns: 132px 56px 1fr; align-items: center; min-height: 44px; border-top: 1px solid var(--line); font-size: 14px; }
+  #controls span { color: var(--text-3); }
+  kbd { display: inline-block; min-width: 28px; padding: 2px 8px; border: 1px solid var(--line); border-bottom-width: 3px; border-radius: 6px; background: var(--raised); font: 500 12px/18px ui-monospace, "SF Mono", Menlo, monospace; text-align: center; }
+</style>
+<script type="importmap">{"imports":{"three":"./node_modules/three/build/three.module.js"}}</script>
+</head>
+<body>
+<header>
+  <svg viewBox="0 0 32 32" aria-hidden="true"><path fill-rule="evenodd" d="M9 4h14l7 12-7 12H9L2 16zm7 6a6 6 0 1 0 0 12 6 6 0 0 0 0-12z"/></svg>
+  <h1>Ratchet &amp; Clank</h1>
+  <button id="fullscreen" type="button">Fullscreen</button>
+</header>
+<main>
+  <div id="stage">
+    <canvas id="screen" width="512" height="416"></canvas>
+    <canvas id="world"></canvas>
+    <canvas id="front" width="512" height="416"></canvas>
+    <div id="start">
+      <svg viewBox="0 0 400 400" aria-hidden="true">
+        <circle cx="200" cy="200" r="198" fill="#1f3f78"/>
+        <g fill="#2f5aa3"><path d="M200 200 90 35A198 198 0 0 1 150 8z"/><path d="M200 200 310 365a198 198 0 0 1-60 27z"/></g>
+        <g fill="#4f7cc4"><path d="M200 200 112 22a198 198 0 0 1 20-10z"/><path d="M200 200 288 378a198 198 0 0 1-20 10z"/></g>
+        <g fill="none" stroke="#173160" stroke-width="1"><circle cx="200" cy="200" r="184"/><circle cx="200" cy="200" r="160"/><circle cx="200" cy="200" r="124"/><circle cx="200" cy="200" r="98"/></g>
+        <circle cx="200" cy="200" r="72" fill="#8fa3bd"/><circle cx="200" cy="200" r="58" fill="#c3cfdd"/><circle cx="200" cy="200" r="48" fill="#8fa3bd"/>
+        <circle cx="200" cy="200" r="27" fill="#211c16"/>
+      </svg>
+      <h2 id="start-title">Put your disc in</h2>
+      <p>Choose the .iso of your own copy of Ratchet &amp; Clank for PlayStation 2, USA version. It stays on this computer.</p>
+      <div>
+        <input id="disc" type="file" accept=".iso">
+        <label class="pick" for="disc">Choose disc image</label>
+      </div>
+    </div>
+  </div>
+  <p id="status" role="status"></p>
+  <ul id="controls" aria-label="Controls">
+    <li><div><kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd></div><span></span>Run</li>
+    <li><div><kbd>Mouse</kbd></div><span></span>Camera, after clicking the picture</li>
+    <li><div><kbd>Space</kbd></div><span>✕</span>Jump</li>
+    <li><div><kbd>Z</kbd></div><span>□</span>Swing the wrench</li>
+    <li><div><kbd>C</kbd></div><span>○</span>Use the gadget in hand</li>
+    <li><div><kbd>V</kbd></div><span>△</span>Hold to pick a gadget</li>
+    <li><div><kbd>Q</kbd></div><span>L1</span>Hold to look around</li>
+    <li><div><kbd>E</kbd></div><span>R1</span>Crouch</li>
+    <li><div><kbd>Enter</kbd></div><span>START</span>Pause, or skip a movie</li>
+    <li><div><kbd>P</kbd></div><span></span>Show the frame rate</li>
+  </ul>
+</main>
+<script>
+  // A script that fails to load or start would otherwise leave the page looking ready.
+  addEventListener('error', (event) => {
+    if (globalThis.rncBoot) return;
+    document.getElementById('status').textContent = `The page could not start: ${event.message || `${event.target.src} did not load. Is "make browser-serve" running?`}`;
+  }, true);
+</script>
+<script type="module" src="./page.mjs"></script>
+</body>
+</html>

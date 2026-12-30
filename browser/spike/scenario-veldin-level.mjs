@@ -13,7 +13,7 @@
 // Staged by hand, standing in for startup code not run here: the work-buffer pointers in
 // D_L00_00173E00. Those buffers live above the 32 MiB RAM image, so they are NOT the console's
 // addresses.
-import { closeSync, openAsBlob, openSync, readSync, writeFileSync } from 'node:fs';
+import { closeSync, openAsBlob, openSync, readFileSync, readSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { IsoReader, SECTOR_BYTES } from '../iso-reader.mjs';
 import { initializeDiscTable } from '../disc-loader.mjs';
@@ -233,7 +233,56 @@ export function onHandover(context, level) {
   console.log(`hand-over to level ${level}: RAM copied, handler tables installed`);
 }
 
-export function report(context) {
+export async function report(context) {
+  if (process.env.TITLE_PLANET) {
+    const { readTitlePlanet } = await import('../title-planet.mjs');
+    const tg = await import('../terrain-geometry.mjs'), ti = await import('../tie-geometry.mjs'), sh = await import('../shrub-geometry.mjs'), mg = await import('../moby-geometry.mjs');
+    const { readFileSync: rf } = await import('node:fs');
+    const dec = (await WebAssembly.instantiate(rf(new URL('../../build/browser/planet-wad.wasm', import.meta.url)), {})).instance.exports;
+    const decompress = (src) => { const b = new Uint8Array(context.memory?.buffer ?? context.view().buffer), len = context.view().getUint32(src + 3, true); dec.wad_reset(); new Uint8Array(dec.memory.buffer, dec.wad_input_address(), len).set(b.subarray(src, src + len)); const n = dec.wad_decode(len, dec.wad_output_capacity()); return n > 0 ? new Uint8Array(dec.memory.buffer, dec.wad_output_address(), n).slice() : null; };
+    const v = context.view(), p = readTitlePlanet(v, decompress);
+    const tryit = (label, f) => { try { const r = f(); console.log('TITLE', label, r); } catch (e) { console.log('TITLE', label, 'FAILED', e.message); } };
+    { const h = v.getUint32(0x1940C0 + 0x14, true), src = h + 0x1000000; console.log('TITLE source', src.toString(16), String.fromCharCode(v.getUint8(src), v.getUint8(src + 1), v.getUint8(src + 2)), v.getUint32(src + 3, true)); }
+    console.log('TITLE planet', p && { hdr: p.hdr.toString(16), bytes: p.header.length, core: p.core.length, words: Array.from(new Uint32Array(p.header.buffer, 0, 26)).map((x) => x.toString(16)).join(' ') });
+    if (p) {
+      tryit('terrain', () => { const t = tg.readTerrainGeometry(p); return `${t.batches.length} batches, ${t.batches.reduce((n, b) => n + b.positions.length / 9, 0)} tris`; });
+      tryit('terrain textures', () => tg.readTerrainTextures(p).length);
+      tryit('tie textures', () => tg.readTieTextures(p).length);
+      tryit('shrub textures', () => tg.readShrubTextures(p).length);
+      tryit('moby textures', () => tg.readMobyTextures(p).length);
+      tryit('tie classes', () => ti.readTieClasses(p, []).size);
+      tryit('tie instances', () => ti.readTieInstances(p.gameplay).length);
+      tryit('shrub classes', () => sh.readShrubClasses(p, []).size);
+      tryit('shrub instances', () => sh.readShrubInstances(p.gameplay).length);
+      tryit('shrub tints', () => { const h = new Map(); for (const i of sh.readShrubInstances(p.gameplay)) { const k = i.tint.join(','); h.set(k, (h.get(k) ?? 0) + 1); } return [...h].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, n]) => k + ' x' + n).join('  '); });
+      const hv = new DataView(p.header.buffer), n = hv.getUint32(24, true), t = hv.getUint32(28, true);
+      const ids = Array.from({ length: n }, (_, i) => hv.getUint32(t + 32 * i + 4, true));
+      tryit('moby classes', () => ids.map((id) => { try { return id + ':' + mg.readMobyGeometry(p, id).triangles; } catch (e) { return id + ':' + e.message.slice(0, 30); } }).join(', '));
+      for (const id of ids) { const m = mg.readMobyClass(p, id); const v2 = m.view; console.log('CLASSPK', id, 'counts +4..+7', [4, 5, 6, 7].map((o) => v2.getUint8(m.base + o)).join(','), 'header', Array.from({ length: 18 }, (_, i) => v2.getUint32(m.base + 4 * i, true).toString(16)).join(' ')); }
+      for (const id of [530, 0]) for (const grp of [0, 1]) { try { const g2 = mg.readMobyGeometry(p, id, grp); let lo = [1e9, 1e9, 1e9], hi = [-1e9, -1e9, -1e9]; for (const b of g2.batches) for (let i = 0; i < b.positions.length; i += 3) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], b.positions[i + k]); hi[k] = Math.max(hi[k], b.positions[i + k]); }
+        console.log('GROUP class', id, 'group', grp, 'tris', g2.triangles, 'materials', g2.batches.map((b) => b.material).join(','), 'lo', lo.map((x) => x.toFixed(2)).join(','), 'hi', hi.map((x) => x.toFixed(2)).join(',')); } catch (e) { console.log('GROUP class', id, 'group', grp, 'FAILED', e.message); } }
+      if (process.env.SHIP_PARTS) { const g = mg.readMobyGeometry(p, 530);
+        for (const b of g.batches) { let lo = [1e9, 1e9, 1e9], hi = [-1e9, -1e9, -1e9]; const jh = new Map();
+          for (let i = 0; i < b.positions.length; i += 3) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], b.positions[i + k]); hi[k] = Math.max(hi[k], b.positions[i + k]); }
+          for (let i = 0; i < b.joints.length; i += 4) { const key = b.weights[i + 1] ? 'blend' : b.joints[i]; jh.set(key, (jh.get(key) ?? 0) + 1); }
+          const per = new Map(); for (let i = 0, v = 0; i < b.positions.length; i += 3, v++) { const j = b.weights[v * 4 + 1] ? 'blend' : b.joints[v * 4]; const e = per.get(j) ?? { n: 0, lo: [1e9, 1e9, 1e9], hi: [-1e9, -1e9, -1e9] }; e.n++; for (let k = 0; k < 3; k++) { e.lo[k] = Math.min(e.lo[k], b.positions[i + k]); e.hi[k] = Math.max(e.hi[k], b.positions[i + k]); } per.set(j, e); }
+          for (const [j, e] of [...per].sort((x, y) => y[1].n - x[1].n)) console.log('SHIPJ', j, e.n, e.lo.map((x) => x.toFixed(2)).join(','), '..', e.hi.map((x) => x.toFixed(2)).join(','));
+          { const P = b.positions, d = (i, j) => Math.hypot(P[i] - P[j], P[i + 1] - P[j + 1], P[i + 2] - P[j + 2]); const hist = [0, 0, 0, 0]; const ex = [];
+            for (let t = 0; t < P.length; t += 9) { const m = Math.max(d(t, t + 3), d(t + 3, t + 6), d(t, t + 6)); hist[m < 0.5 ? 0 : m < 1 ? 1 : m < 2 ? 2 : 3]++; if (m >= 1 && ex.length < 6) ex.push(t / 9 + ':' + m.toFixed(2) + '@' + [P[t], P[t + 1], P[t + 2]].map((x) => x.toFixed(2)).join(',')); }
+            console.log('SHIPEDGE <0.5/<1/<2/>=2', hist.join('/'), ex.join('  ')); }
+          console.log('SHIP material', b.material, 'texture', g.textures[b.material], 'tris', b.positions.length / 9, 'lo', lo.map((x) => x.toFixed(2)).join(','), 'hi', hi.map((x) => x.toFixed(2)).join(','), 'joints', [...jh].sort((x, y) => y[1] - x[1]).slice(0, 8).map(([k, n]) => k + ':' + n).join(' ')); } }
+      const begin = v.getUint32(0x15FF18, true); const live = [];
+      for (let m = begin; begin && m < begin + 0x100 * 300; m += 0x100) { const st = v.getUint8(m + 0x20); if (st === 0xFF) break; live.push(`${v.getInt16(m + 0xA6, true)}/${st}/${v.getUint16(m + 0x34, true).toString(16)}`); }
+      console.log('TITLE mobys', begin.toString(16), live.join(' '));
+      console.log('TITLE camera', Array.from({ length: 4 }, (_, i) => v.getFloat32(0x186F40 + 0x140 + 4 * i, true).toFixed(2)).join(' '));
+    }
+  }
+  if (process.env.MOVIE_TABLE) {
+    const v = context.view(), starts = new Set(readFileSync(process.env.MOVIE_TABLE, 'utf8').trim().split('\n').map((l) => +l.split(' ')[0]));
+    const hits = [];
+    for (let off = 0; off < 0x2B00; off += 4) { const sec = v.getInt32(DISC_TABLE + off, true), size = v.getInt32(DISC_TABLE + off + 4, true); if (starts.has(sec) && size > 0) hits.push(`+0x${off.toString(16)} sector ${sec} size ${size}`); }
+    console.log('MOVIE TABLE:\n' + hits.join('\n'));
+  }
   if (process.env.HERO_ITEMS) {
     const v = context.view(), hero = 0x13F350;
     console.log(`moby table: begin 0x${v.getUint32(0x15FFD8, true).toString(16)} end 0x${v.getUint32(0x15FFDC, true).toString(16)} words around: ${[0x15FFD0, 0x15FFD4, 0x15FFD8, 0x15FFDC, 0x15FFE0, 0x15FFE4, 0x15FFE8].map((a) => '0x' + a.toString(16) + '=' + v.getUint32(a, true).toString(16)).join(' ')}`);

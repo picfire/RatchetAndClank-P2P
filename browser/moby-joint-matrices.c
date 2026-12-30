@@ -86,6 +86,17 @@ static void blend_weighted(f32 *out, const f32 *a, const f32 *b) {
     for (s32 i = 0; i < 4; i++) out[i] = v[i] * inv;
 }
 
+/* Drawing (rnc_moby_all_joint_matrices) keeps every scale record. 0x2109b8 on the EE skips a
+   record whose flag word has bit 15 clear (bgez on the record's doubleword at 0x210bf4 and
+   0x210cd8), but the EE does not draw with it: moby_proc (0x211e18) passes the animation frames
+   (moby + 0x54, + 0x60, + 0x64, + 0x68, + 0x6c) to the VU1 microcode, which poses the moby
+   itself. Scene animations size their props with such records (the title's gear 0.436 and crate
+   0.6, two of Ratchet's joints 0.53 / 0.614), so the drawn pose applies them; the microcode's own
+   handling is not decoded, so this is ASSUMED from those sizes. Game logic (get_moby_joint_matrices,
+   attachment points) keeps the EE's behaviour. */
+static s32 draw_all_scales;
+static u32 scale_flag(u16 flags) { return (flags & 0x8000) ? (u32)((flags >> 14) & 3) - 1 : 1u; }
+
 /* The local-pose stage of 0x2109b8: every slot's rotation, scale and translation, parked poses
    and manipulators applied, before the matrices. */
 static void compute_local_pose(u8 *m, const u8 *joint_flags) {
@@ -128,10 +139,10 @@ static void compute_local_pose(u8 *m, const u8 *joint_flags) {
             const u32 slot = 64u * record[6];
             const u16 flags = rd16(record + 6);
             f32 *v;
-            if (!(flags & 0x8000)) continue;
+            if (!(flags & 0x8000) && !draw_all_scales) continue;
             *spr_word(scale_tail + 0xc) = SPR_MARK | slot;
             scale_tail = slot;
-            *spr_word(slot + 0x1c) = (u32)((flags >> 14) & 3) - 1;
+            *spr_word(slot + 0x1c) = scale_flag(flags);
             v = spr_vec(slot);
             set4(v, rd16(record) * (1.0f / 4096.0f), rd16(record + 2) * (1.0f / 4096.0f),
                  rd16(record + 4) * (1.0f / 4096.0f), 0.0f);
@@ -153,10 +164,10 @@ static void compute_local_pose(u8 *m, const u8 *joint_flags) {
             const u32 slot = 64u * record[6];
             const u16 flags = rd16(record + 6);
             const u32 link = *spr_word(slot + 0xc);
-            if (!(flags & 0x8000)) continue;
+            if (!(flags & 0x8000) && !draw_all_scales) continue;
             set4(spr_vec(slot + 0x10), rd16(record) * (1.0f / 4096.0f), rd16(record + 2) * (1.0f / 4096.0f),
                  rd16(record + 4) * (1.0f / 4096.0f), 0.0f);
-            *spr_word(slot + 0x1c) = (u32)((flags >> 14) & 3) - 1;
+            *spr_word(slot + 0x1c) = scale_flag(flags);
             if (link != 0) continue;
             *spr_word(scale_tail + 0xc) = SPR_MARK | slot;
             scale_tail = slot;
@@ -216,10 +227,10 @@ static void compute_local_pose(u8 *m, const u8 *joint_flags) {
         for (; cur_scales != 0; cur_scales--, record += 8) {
             const u32 slot = 64u * record[6];
             const u16 flags = rd16(record + 6);
-            if (!(flags & 0x8000)) continue;
+            if (!(flags & 0x8000) && !draw_all_scales) continue;
             set4(spr_vec(slot + 0x10), rd16(record) * (1.0f / 4096.0f), rd16(record + 2) * (1.0f / 4096.0f),
                  rd16(record + 4) * (1.0f / 4096.0f), 0.0f);
-            *spr_word(slot + 0x1c) = (u32)((flags >> 14) & 3) - 1;
+            *spr_word(slot + 0x1c) = scale_flag(flags);
         }
         for (; cur_translations != 0; cur_translations--, record += 8) {
             const u32 slot = 64u * record[6];
@@ -416,7 +427,9 @@ s32 rnc_moby_all_joint_matrices(u8 *m, u8 *out, s32 capacity) {
     __builtin_memset(flags, 0, sizeof(flags));
     for (s32 j = 0; j < joints; j++) flags[j] = 1;
     flags[0x7f] = (u8)joints;
+    draw_all_scales = 1;
     rnc_compute_moby_joint_slots(m, flags);
+    draw_all_scales = 0;
     __builtin_memcpy(out, spr, 64u * (u32)joints);
     return joints;
 }

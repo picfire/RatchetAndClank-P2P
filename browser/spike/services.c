@@ -206,7 +206,6 @@ s32 sceGsSyncV(s32 mode) {
 s32 sceGsSyncV_by_address(s32 mode) __asm__("FUN_00122298");
 s32 sceGsSyncV_by_address(s32 mode) { return sceGsSyncV(mode); }
 s32 spike_vsync_waits(void) { return vsync_waits; }
-static s32 vsync_count(void) { return vsync_waits; }
 
 /* ---- Audio: NOT implemented -------------------------------------------------------------------
    src/audio talks to the 989snd driver on the IOP over SIF RPC. None of that exists here. These
@@ -265,33 +264,19 @@ s32 spike_sound_banks_by_location(void);
 static s32 spr_transfers;
 s32 spike_spr_transfers(void) { return spr_transfers; }
 
-/* The 989snd commands the game waits on, answered from a model of VAG streams; nothing is played.
-     0x2C play a VAG stream (snd_play_vag_stream_by_loc_ex_cb: { location, size, ... }): a nonzero
-          handle (0 makes music_secondary_start_callback start the request again).
-     0x4F is it buffered: 1 for a live handle (music_channel_ready_callback then marks the channel
-          ready, which start_scene waits for).
-     0x19 is it still playing / 0x32 time remaining: from the stream's length, read from a VAGp
-          header at its disc location (big-endian data size at +0x0C, sample rate at +0x10;
-          28 samples per 16-byte block) and the vsyncs since it started (60 a second).
-   ASSUMED, not read from the IOP module: that the location is a disc sector, and that time
-   remaining is in 48 kHz samples (the game's own placeholder is 48000). A stream without a VAGp
-   header (help-desk voice lines, for instance) takes its length from the request itself:
-   { location, size in bytes, pitch << 16 | volume, ... } (snd_play_vag_stream_by_loc_ex_cb), the
-   SPU pitch giving the rate (0x1000 = 48 kHz). Before that fallback, such a stream reported
-   "still playing" forever and the help message waiting on it never finished. Other commands
-   answer 0. */
-static struct { s32 live; s32 start; s32 samples; s32 rate; } vag_streams[64];
-/* The page plays the streams (boot-runtime.mjs): the request as sent, and stop / pause / continue
-   by handle (-1: every stream). The Node runner ignores them. */
-extern void spike_stream_play(s32 handle, s32 location, s32 size, s32 word2, s32 word3, s32 word4)
+/* The 989snd commands about VAG streams (music, voice lines) go to the host, which keeps the streams
+   and answers as the driver does (browser/vag-streams.mjs names each command and where it was read
+   in the driver). The host outlives the hand-over from the boot program to a level program, as the
+   I/O processor does. Other commands (sound banks and effects) answer 0: they are not played yet. */
+extern s32 spike_stream_play(const s32 *request, s32 bytes, s32 rate)
     __attribute__((import_module("env"), import_name("spike_stream_play")));
-extern void spike_stream_control(s32 handle, s32 action)
-    __attribute__((import_module("env"), import_name("spike_stream_control")));
+extern s32 spike_stream_command(s32 command, const s32 *words, s32 count)
+    __attribute__((import_module("env"), import_name("spike_stream_command")));
 static s32 streams_without_header;
 s32 spike_streams_without_header(void) { return streams_without_header; }
-static s32 vsync_count(void);
 s32 spike_sound_command_counts[128];
 s32 spike_sound_0x11_log[64], spike_sound_0x11_log_count;
+static s32 big_endian(const u8 *p) { return (s32)(((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3]); }
 static s32 sound_command(s32 command, const void *data, s32 size) {
     if (command >= 0 && command < 128) spike_sound_command_counts[command]++;
     if (command == 0x11 && size >= 12 && spike_sound_0x11_log_count < 16) {
@@ -299,85 +284,22 @@ static s32 sound_command(s32 command, const void *data, s32 size) {
         for (s32 k = 0; k < 4; k++) spike_sound_0x11_log[spike_sound_0x11_log_count * 4 + k] = k * 4 < size ? w[k] : 0;
         spike_sound_0x11_log_count++;
     }
-    if (command == 0x2C && size >= 4) {
-        /* A stream frees its slot when its time is up, whether or not the game asks about it
-           (on the IOP a finished stream releases its voice); with every slot live, the oldest
-           is replaced. Before this, slots leaked: after 64 streams every request was answered
-           0, which music_secondary_start_callback retries at once, filling the command buffer
-           until snd_send_iop_command_no_wait spun forever in snd_flush_sound_commands. */
-        s32 oldest = 0;
-        for (s32 i = 0; i < 64; i++) {
-            if (!vag_streams[i].live) continue;
-            if (vag_streams[i].samples >= 0 && (vsync_count() - vag_streams[i].start) * vag_streams[i].rate / 60 >= vag_streams[i].samples)
-                vag_streams[i].live = 0;
-            else if (vag_streams[i].start < vag_streams[oldest].start || !vag_streams[oldest].live)
-                oldest = i;
+    if (command == 0x2C && size >= 28) {
+        static u8 sector[2048];
+        s32 request[7], bytes = 0, rate = 0;
+        /* Copied first: the disc read suspends the program. */
+        __builtin_memcpy(request, data, sizeof(request));
+        /* A VAGp header: data size at +0x0C and sample rate at +0x10, big-endian. */
+        if (request[0] > 0 && host_disc_read((u32)request[0], 1, sector) && sector[0] == 'V' &&
+            sector[1] == 'A' && sector[2] == 'G' && sector[3] == 'p') {
+            bytes = big_endian(sector + 0x0C);
+            rate = big_endian(sector + 0x10);
         }
-        s32 any_free = 0;
-        for (s32 i = 0; i < 64; i++) if (!vag_streams[i].live) any_free = 1;
-        if (!any_free) vag_streams[oldest].live = 0;
-        for (s32 i = 0; i < 64; i++) {
-            if (vag_streams[i].live) continue;
-            static u8 sector[2048];
-            const s32 location = *(const s32 *)data;
-            vag_streams[i].live = 1;
-            vag_streams[i].start = vsync_count();
-            vag_streams[i].samples = -1;
-            vag_streams[i].rate = 0;
-            if (location > 0 && host_disc_read((u32)location, 1, sector) && sector[0] == 'V' &&
-                sector[1] == 'A' && sector[2] == 'G' && sector[3] == 'p') {
-                const u32 bytes = ((u32)sector[12] << 24) | ((u32)sector[13] << 16) | ((u32)sector[14] << 8) | sector[15];
-                const u32 rate = ((u32)sector[16] << 24) | ((u32)sector[17] << 16) | ((u32)sector[18] << 8) | sector[19];
-                if (rate >= 8000 && rate <= 96000) {
-                    vag_streams[i].samples = (s32)(bytes / 16 * 28);
-                    vag_streams[i].rate = (s32)rate;
-                }
-            }
-            if (vag_streams[i].samples < 0 && size >= 12) {
-                const s32 bytes = ((const s32 *)data)[1];
-                const u32 pitch = (u32)((const s32 *)data)[2] >> 16;
-                streams_without_header += 1;
-                if (bytes > 0 && pitch > 0) {
-                    vag_streams[i].samples = bytes / 16 * 28;
-                    vag_streams[i].rate = (s32)((pitch * 48000u) / 0x1000u);
-                }
-            }
-            stream_starts += 1;
-            if (size >= 16) {
-                const s32 *request = (const s32 *)data;
-                spike_stream_play(0x100 + i, location, request[1], request[2], request[3], size >= 20 ? request[4] : 0);
-            }
-            return 0x100 + i;
-        }
-        return 0;
+        if (bytes <= 0 || rate < 4000 || rate > 96000) { bytes = rate = 0; streams_without_header += 1; }
+        stream_starts += 1;
+        return spike_stream_play(request, bytes, rate);
     }
-    /* 0x15 snd_stop_sound { handle }, 45 / 46 snd_pause / snd_continue_vag_stream { handle },
-       0x34 snd_stop_all_streams: passed to the page's player (0 stop, 1 pause, 2 continue). */
-    if (command == 0x34) { spike_stream_control(-1, 0); return 0; }
-    if (size >= 4 && (command == 0x15 || command == 45 || command == 46)) {
-        const s32 handle = *(const s32 *)data;
-        if (handle >= 0x100 && handle < 0x100 + 64) {
-            if (command == 0x15) vag_streams[handle - 0x100].live = 0;
-            spike_stream_control(handle, command == 0x15 ? 0 : command == 45 ? 1 : 2);
-        }
-        return 0;
-    }
-    if (size >= 4 && (command == 0x4F || command == 0x19 || command == 0x32)) {
-        const s32 handle = *(const s32 *)data - 0x100;
-        s32 elapsed, total;
-        if (handle < 0 || handle >= 64 || !vag_streams[handle].live) return 0;
-        if (command == 0x4F) return 1;
-        /* 0x19 (snd_sound_is_still_playing_cb) answers the handle while it plays and 0 after:
-           music_update_stream's callback (set_sound_handle_id) stores the answer as the stream's
-           handle. Answering 1 made the music's handle 1, which the next poll found dead, so the
-           game restarted the segment every few frames. */
-        if (vag_streams[handle].samples < 0) return command == 0x19 ? 0x100 + handle : 48000;
-        elapsed = (vsync_count() - vag_streams[handle].start) * vag_streams[handle].rate / 60;
-        total = vag_streams[handle].samples;
-        if (elapsed >= total) { if (command == 0x19) vag_streams[handle].live = 0; return 0; }
-        return command == 0x19 ? 0x100 + handle : (s32)((s64)(total - elapsed) * 48000 / vag_streams[handle].rate);
-    }
-    return 0;
+    return spike_stream_command(command, data, size / 4);
 }
 s32 spike_sound_stream_starts(void) { return stream_starts; }
 

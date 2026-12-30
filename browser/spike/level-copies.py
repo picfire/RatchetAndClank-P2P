@@ -8,7 +8,7 @@ the boot ELF's loadable segments; a copy that sits at exactly one boot address i
 `level_symbol boot_symbol`. Copies with jal/j (address-relative) words are compared with the
 target field masked. Static analysis only; it prints, it does not edit.
 
-Usage: browser/spike/level-copies.py [level=0] [--elf build/rea/SCUS_971.99]
+Usage: browser/spike/level-copies.py [level=0] [--elf build/disc/SCUS_971.99]
 """
 import json
 import pathlib
@@ -17,7 +17,7 @@ import struct
 import sys
 
 level = int(next((a for a in sys.argv[1:] if not a.startswith('--') and sys.argv[sys.argv.index(a) - 1] != '--elf'), '0'))
-elf_path = sys.argv[sys.argv.index('--elf') + 1] if '--elf' in sys.argv else 'build/rea/SCUS_971.99'
+elf_path = sys.argv[sys.argv.index('--elf') + 1] if '--elf' in sys.argv else 'build/disc/SCUS_971.99'
 with open(f'config/us/levels/level-{level:02d}.json', encoding='utf-8') as handle:
     text = next(s for s in json.load(handle)['sections'] if s['name'] == '.text')
 code = open(f'config/us/overlays/level_{level:02d}/text.bin', 'rb').read()
