@@ -50,3 +50,6 @@ desktop.ini
 next_steps.txt
 report.txt
 gccdump.*
+
+# macOS
+.DS_Store

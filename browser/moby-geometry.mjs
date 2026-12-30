@@ -36,10 +36,13 @@ export function readMobyClass(planet, classId = 0) {
   throw new Error(`Moby class ${classId} is absent from this planet.`);
 }
 
-export function readMobyGeometry(planet, classId = 0) {
+// group: which packet list (class byte +4 counts the first, +5 the second; they follow each other).
+export function readMobyGeometry(planet, classId = 0, group = 0) {
   const model = readMobyClass(planet, classId);
   const { base, view, range } = model;
-  range(model.packets, model.highLodCount * 16);
+  const firstPacket = group === 0 ? 0 : model.highLodCount;
+  const packetCount = group === 0 ? model.highLodCount : view.getUint8(base + 5);
+  range(model.packets, (firstPacket + packetCount) * 16);
   const cache = new Map(), skinCache = new Map(), matrixPalette = new Map(), batches = new Map();
   function jointSkin(joint) {
     // Rigid classes (crates, orbs) have no skeleton; every vertex is model-space.
@@ -52,7 +55,7 @@ export function readMobyGeometry(planet, classId = 0) {
     return matrixPalette.get(address);
   }
   let triangles = 0, activeMaterial = 0;
-  for (let packet = 0; packet < model.highLodCount; packet++) {
+  for (let packet = firstPacket; packet < firstPacket + packetCount; packet++) {
     const record = model.packets + packet * 16;
     const data = range(base + view.getUint32(record, true), view.getUint16(record + 4, true) * 16);
     const end = data + view.getUint16(record + 4, true) * 16;

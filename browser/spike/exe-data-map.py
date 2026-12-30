@@ -15,7 +15,7 @@ overlay_exe_data.py, and the gp-relative small-data accesses at the same offsets
 sky_draw_shell_gouraud reads gp - 0x6730 where the executable's reads gp - 0x67f0). Static comparison of local files only. Output:
 build/spike/exe-data-lNN.json = { "0x<executable address>": "0x<level address>", ... }
 
-Usage: browser/spike/exe-data-map.py [level=0] [--elf build/rea/SCUS_971.99]
+Usage: browser/spike/exe-data-map.py [level=0] [--elf build/disc/SCUS_971.99]
 """
 import json
 import os
@@ -51,7 +51,7 @@ def addresses(code):
 
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith('--')]
-    elf_path = 'build/rea/SCUS_971.99'
+    elf_path = 'build/disc/SCUS_971.99'
     if '--elf' in sys.argv:
         elf_path = sys.argv[sys.argv.index('--elf') + 1]
         args.remove(elf_path)
@@ -98,6 +98,7 @@ def main():
 
     mapping = {}
     ambiguous = 0
+    unsettled = {}
     for source, targets in votes.items():
         if len(targets) == 1:
             target = next(iter(targets))
@@ -105,6 +106,20 @@ def main():
                 mapping[f'0x{source:08x}'] = f'0x{target:08x}'
         else:
             ambiguous += 1
+            unsettled[source] = targets
+    # Votes that disagree come from registers the simple %hi tracking follows past a branch. One
+    # target is taken when it has most of the votes and a mapped address within 16 bytes moves by
+    # the same distance (menu_item_info, 0x1863d0: 15 of 26, and 0x1863d8 agrees).
+    settled = {}
+    for source, targets in unsettled.items():
+        target = max(targets, key=targets.get)
+        near = [int(mapping[key], 16) - int(key, 16) for key in
+                (f'0x{source + step:08x}' for step in range(-16, 17)) if key in mapping]
+        if target != source and 2 * targets[target] > sum(targets.values()) and near and set(near) == {target - source}:
+            settled[f'0x{source:08x}'] = f'0x{target:08x}'
+    mapping.update(settled)
+    ambiguous -= len(settled)
+    print(f'  settled by majority and neighbour: {settled}')
     out = os.path.join(ROOT, 'build', 'spike', f'exe-data-l{level:02d}.json')
     with open(out, 'w', encoding='utf-8') as handle:
         json.dump(dict(sorted(mapping.items())), handle, indent=0)

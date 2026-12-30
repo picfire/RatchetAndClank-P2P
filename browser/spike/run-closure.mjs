@@ -26,6 +26,7 @@ import { execFileSync } from 'node:child_process';
 import { deflateSync } from 'node:zlib';
 import { GsRenderer } from '../gs-renderer.mjs';
 import { parseVif, readChain } from './display-list.mjs';
+import { STREAM_COMMANDS, VagStreams } from '../vag-streams.mjs';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -64,6 +65,8 @@ let debugLines = 0;
 // names it (build/spike/<name>.wasm, e.g. level). See handOver below.
 const handoverName = option('--handover', null);
 class Handover extends Error {}
+const streams = new VagStreams({ clock: () => hostFrames / 60 });
+const streamWords = (at, count) => Array.from(new Int32Array(context.memory.buffer, at, count));
 function buildImports(module) {
 const imports = {};
 for (const { module: from, name: symbol, kind } of WebAssembly.Module.imports(module)) {
@@ -83,8 +86,10 @@ for (const { module: from, name: symbol, kind } of WebAssembly.Module.imports(mo
     };
   } else if (symbol === 'spike_debug_print') { // the game's own printf (debug text)
     imports[from][symbol] = (address) => { const text = context.cString(address).replace(/\n$/, ''); if (debugLines++ < 40) console.log(`game printf: ${text}`); };
-  } else if (symbol === 'spike_stream_play' || symbol === 'spike_stream_control') {
-    imports[from][symbol] = () => {};
+  } else if (symbol === 'spike_stream_play') { // VAG streams: timed by host frames, not heard
+    imports[from][symbol] = (at, bytes, rate) => streams.play(streamWords(at, 7), bytes, rate);
+  } else if (symbol === 'spike_stream_command') {
+    imports[from][symbol] = (command, at, count) => (STREAM_COMMANDS.has(command) ? streams.command(command, streamWords(at, count)) : 0);
   } else if (symbol === 'spike_note_bad_segment') {
     imports[from][symbol] = () => {};
   } else if (symbol === 'spike_pad_buttons') { // the controller (services.c scePad2Read): --pad script
@@ -423,7 +428,7 @@ if (gsStats.chains) {
   console.log(`GS texture formats sampled: ${JSON.stringify(Object.fromEntries(gs.stats.formats))}`);
   if (gs.stats.unsupported.size) console.log(`GS not implemented: ${JSON.stringify(Object.fromEntries(gs.stats.unsupported))}`);
 }
-scenario.report?.(context, results);
+await scenario.report?.(context, results);
 if (deferredCalls.size) {
   console.log('NOT DONE - skipped because the subsystem that consumes it does not exist yet:');
   for (const [symbol, count] of deferredCalls) console.log(`  ${symbol} x${count}: ${deferred[symbol]}`);

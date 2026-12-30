@@ -397,6 +397,24 @@
       "replace": "        {\n            extern void level_update_visible_mobys(void) __asm__(\"FUN_L00_00264848\");\n            level_update_visible_mobys();\n        }\n        enqueue_voice_request();"
     },
     {
+      "file": "src/overlays/shared/ui/menus/initialize_pause_menu.c",
+      "why": "As in update_cutscene_playback.c: the level program's jal here goes to 0x264848, its own copy of update_visible_mobys.",
+      "find": "    update_visible_mobys();\n    sound_update();",
+      "replace": "    { extern void level_update_visible_mobys(void) __asm__(\"FUN_L00_00264848\"); level_update_visible_mobys(); }\n    sound_update();"
+    },
+    {
+      "file": "src/overlays/shared/vendor/vendor_menu.c",
+      "why": "As in update_cutscene_playback.c: the level program's jal here goes to 0x264848, its own copy of update_visible_mobys.",
+      "find": "                update_visible_mobys();\n                FUN_0022dc50();",
+      "replace": "                { extern void level_update_visible_mobys(void) __asm__(\"FUN_L00_00264848\"); level_update_visible_mobys(); }\n                FUN_0022dc50();"
+    },
+    {
+      "file": "src/overlays/shared/vendor/vendor_menu.c",
+      "why": "As in update_cutscene_playback.c: the level program's jal here goes to 0x264848, its own copy of update_visible_mobys.",
+      "find": "        update_visible_mobys();\n        FUN_0022dc50();\n        coordinate_hero_frame_update();",
+      "replace": "        { extern void level_update_visible_mobys(void) __asm__(\"FUN_L00_00264848\"); level_update_visible_mobys(); }\n        FUN_0022dc50();\n        coordinate_hero_frame_update();"
+    },
+    {
       "file": "src/rendering/packets/transform_scaled_vertex_batch.c",
       "why": "0x2106f8 (assembly: attachment point positions) reads its inputs from a0..a3, which here still hold transform_scaled_vertex_batch's own arguments (render instance, count, point indices, cursor); the recovered C calls it with no arguments. In WebAssembly the arguments are passed explicitly.",
       "find": "extern void FUN_002106f8(void);",
@@ -590,15 +608,75 @@
     },
     {
       "file": "src/overlays/l00/level_class_tables.c",
-      "why": "camera_run_setup_to_new_cam calls run_setup(cam), but camera type 4's run_setup, initialize_hero_aligned_camera_mode (0x2ea7a0), is defined with no parameter: on the EE the extra a0 is harmless, in WebAssembly the indirect call traps ('call_indirect to a signature that does not match', reported from the page near Veldin's bridge). The table takes an adapter of the slot's type; the function itself is unchanged for its direct callers. The other 27 slots of level 0's table match their definitions.",
+      "why": "camera_run_setup_to_new_cam calls run_setup(cam), but camera type 4's run_setup, initialize_hero_aligned_camera_mode (0x2ea7a0), is defined with no parameter: on the EE the extra a0 is harmless, in WebAssembly the indirect call traps ('call_indirect to a signature that does not match', reported from the page near Veldin's bridge). The table takes an adapter of the slot's type; the function itself is unchanged for its direct callers. The other 27 slots of level 0's table match their definitions. It passes the camera, which the function hands on to reset_hero_aligned_camera (see hero_aligned_camera.c).",
       "find": "struct CameraType level_camera_types[8] __asm__(\"D_L00_001EA880\") __attribute__((section(\"lvl.camvtbl\"))) = {",
-      "replace": "static void initialize_hero_aligned_camera_mode_for_table(struct UpdateCam *cam) { (void)cam; initialize_hero_aligned_camera_mode(); }\nstruct CameraType level_camera_types[8] __asm__(\"D_L00_001EA880\") __attribute__((section(\"lvl.camvtbl\"))) = {"
+      "replace": "extern void initialize_hero_aligned_camera_mode_of(struct UpdateCam *) __asm__(\"spike_hero_aligned_camera_mode_of\");\nstatic void initialize_hero_aligned_camera_mode_for_table(struct UpdateCam *cam) { initialize_hero_aligned_camera_mode_of(cam); }\nstruct CameraType level_camera_types[8] __asm__(\"D_L00_001EA880\") __attribute__((section(\"lvl.camvtbl\"))) = {"
     },
     {
       "file": "src/overlays/l00/level_class_tables.c",
       "why": "camera_run_setup_to_new_cam calls run_setup(cam), but camera type 4's run_setup, initialize_hero_aligned_camera_mode (0x2ea7a0), is defined with no parameter: on the EE the extra a0 is harmless, in WebAssembly the indirect call traps ('call_indirect to a signature that does not match', reported from the page near Veldin's bridge). The table takes an adapter of the slot's type; the function itself is unchanged for its direct callers. The other 27 slots of level 0's table match their definitions.",
       "find": "     camera_transition_update, initialize_hero_aligned_camera_mode,",
       "replace": "     camera_transition_update, initialize_hero_aligned_camera_mode_for_table,"
+    },
+    {
+      "file": "src/overlays/shared/camera/hero_aligned_camera.c",
+      "why": "Pass-through argument: the jal to reset_hero_aligned_camera (0x2e9ef0) at 0x2ea7e4 leaves a0 as the caller set it, the camera. The recovered C calls it through an alias with no parameter, which clang compiles to a trap (reported from the page: L1 stopped the game).",
+      "find": "void initialize_hero_aligned_camera_mode(void) {\n    LevelCamera *shared",
+      "replace": "void initialize_hero_aligned_camera_mode_of(char *camera_object) __asm__(\"spike_hero_aligned_camera_mode_of\");\nvoid initialize_hero_aligned_camera_mode_of(char *camera_object) {\n    LevelCamera *shared"
+    },
+    {
+      "file": "src/overlays/shared/camera/hero_aligned_camera.c",
+      "why": "As above: the camera is passed on.",
+      "find": "    FUN_L00_002e9ef0_v();",
+      "replace": "    reset_hero_aligned_camera(camera_object);"
+    },
+    {
+      "file": "src/audio/music/music_transition.c",
+      "why": "snd_play_vag_stream_by_loc_ex_cb returns nothing; the declared s32 made the call a trap. The result is taken as u16 and only tested for being negative, which it never is, so 0 stands for it.",
+      "find": "extern s32 snd_play_vag_stream_by_loc_ex_cb(\n    s32, s32, s32, s32, s16, s32, s32, s32, s32, void (*)(), u64) __asm__(\"FUN_0012ec08\");",
+      "replace": "extern void play_stream_real(s32, s32, s32, s32, s32, s32, s32, s32, s32, s32, u64) __asm__(\"FUN_0012ec08\");\nstatic s32 snd_play_vag_stream_by_loc_ex_cb(s32 a, s32 b, s32 c, s32 d, s16 e, s32 f, s32 g, s32 h, s32 i, void (*cb)(), u64 context) {\n    play_stream_real(a, b, c, d, e, f, g, h, i, (s32)cb, context);\n    return 0;\n}"
+    },
+    {
+      "file": "src/audio/music/music_update.c",
+      "why": "The definition takes the callback context as s32; the declared s64 made a music fade's call a trap.",
+      "find": "extern void snd_set_sound_params_cb(s32, s32, s32, s32, s32, s32, void (*)(u32, s64), s64) __asm__(\"FUN_0012e4c0\");",
+      "replace": "extern void set_params_real(s32, s32, s32, s32, s32, s32, s32, s32) __asm__(\"FUN_0012e4c0\");\nstatic void snd_set_sound_params_cb(s32 a, s32 b, s32 c, s32 d, s32 e, s32 f, void (*cb)(u32, s64), s64 context) {\n    set_params_real(a, b, c, d, e, f, (s32)cb, (s32)context);\n}"
+    },
+    {
+      "file": "src/game/update_mode_freeze.c",
+      "why": "The definition returns s32; declared void, the call is a trap.",
+      "find": "extern void snd_flush_sound_commands() __asm__(\"FUN_0012dc80\");",
+      "replace": "extern s32 snd_flush_sound_commands(void) __asm__(\"FUN_0012dc80\");"
+    },
+    {
+      "file": "src/rendering/frame/reset_graphics.c",
+      "why": "The definition returns nothing; declared s32, the call is a trap.",
+      "find": "extern s32          vu1_init_chain() __asm__(\"FUN_002335d0\");",
+      "replace": "extern void         vu1_init_chain(void) __asm__(\"FUN_002335d0\");"
+    },
+    {
+      "file": "src/game/service_level_archive_load.c",
+      "why": "The definition returns nothing; the header says s32, which makes the call a trap.",
+      "find": "#include \"rnc/audio/banks/snd_unload_bank.h\"",
+      "replace": "extern void snd_unload_bank(s32) __asm__(\"FUN_0012e1d8\");"
+    },
+    {
+      "file": "src/overlays/shared/hero/hero_frame_update.c",
+      "why": "The hero update's last jal goes to 0x20ea50, which calls 0x20dd20, 0x20e728 and 0x20da68: the item, held-item and swim animation layers. functions.tsv lists that address as a copy of begin_draw_frame, whose three argument-less calls have the same shape once call targets are masked, and the source follows it. The layers were attached but never advanced, so their zero entries scaled every joint to nothing (Ratchet vanished when throwing while running), and the renderer was reset mid-frame.",
+      "find": "    begin_draw_frame();",
+      "replace": "    {\n        extern void hero_item_layers(void) __asm__(\"FUN_L00_0020dd20\");\n        extern void hero_held_item_layers(void) __asm__(\"FUN_L00_0020e728\");\n        extern void hero_condition_layer(void) __asm__(\"FUN_L00_0020da68\");\n        hero_item_layers();\n        hero_held_item_layers();\n        hero_condition_layer();\n    }"
+    },
+    {
+      "file": "src/overlays/shared/hero/hero_idle_sequence.c",
+      "why": "The hero update's last jal goes to 0x20ea50, which calls 0x20dd20, 0x20e728 and 0x20da68: the item, held-item and swim animation layers. functions.tsv lists that address as a copy of begin_draw_frame, whose three argument-less calls have the same shape once call targets are masked, and the source follows it. The layers were attached but never advanced, so their zero entries scaled every joint to nothing (Ratchet vanished when throwing while running), and the renderer was reset mid-frame.",
+      "find": "    begin_draw_frame();",
+      "replace": "    {\n        extern void hero_item_layers(void) __asm__(\"FUN_L00_0020dd20\");\n        extern void hero_held_item_layers(void) __asm__(\"FUN_L00_0020e728\");\n        extern void hero_condition_layer(void) __asm__(\"FUN_L00_0020da68\");\n        hero_item_layers();\n        hero_held_item_layers();\n        hero_condition_layer();\n    }"
+    },
+    {
+      "file": "src/overlays/shared/hero/update_hero_frame_pipeline.c",
+      "why": "The hero update's last jal goes to 0x20ea50, which calls 0x20dd20, 0x20e728 and 0x20da68: the item, held-item and swim animation layers. functions.tsv lists that address as a copy of begin_draw_frame, whose three argument-less calls have the same shape once call targets are masked, and the source follows it. The layers were attached but never advanced, so their zero entries scaled every joint to nothing (Ratchet vanished when throwing while running), and the renderer was reset mid-frame.",
+      "find": "    begin_draw_frame();",
+      "replace": "    {\n        extern void hero_item_layers(void) __asm__(\"FUN_L00_0020dd20\");\n        extern void hero_held_item_layers(void) __asm__(\"FUN_L00_0020e728\");\n        extern void hero_condition_layer(void) __asm__(\"FUN_L00_0020da68\");\n        hero_item_layers();\n        hero_held_item_layers();\n        hero_condition_layer();\n    }"
     }
   ],
   "prototypes": [

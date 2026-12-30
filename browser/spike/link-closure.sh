@@ -54,7 +54,7 @@ fi
 # libc for the adapters' math and memcpy calls; only the members they reference are linked.
 LIBC="$(em-config CACHE)/sysroot/lib/wasm32-emscripten/libc.a"
 
-node browser/spike/closure.mjs "$ROOT${TABLE_ROOTS:+,$TABLE_ROOTS}" "$LEVEL" --list > "$S/$NAME-closure.txt"
+node browser/spike/closure.mjs "$ROOT${TABLE_ROOTS:+,$TABLE_ROOTS,spike_page_callbacks}" "$LEVEL" --list > "$S/$NAME-closure.txt"
 sed -n '/^reached files:/,$p' "$S/$NAME-closure.txt" | tail -n +2 \
   | sed -E 's|^ +src/||; s|\.c$||; s|/|__|g; s|^|'"$S"'/obj/|; s|$|.o|' > "$S/$NAME-objects.txt"
 if [ "$NAME" = boot ]; then # the boot variants replace their level-program counterparts
@@ -105,6 +105,8 @@ done
 if grep -q spike_vsync_yield "$S/$NAME.wasm" 2>/dev/null; then
   "$(em-config BINARYEN_ROOT)/bin/wasm-opt" "$S/$NAME.wasm" -g --asyncify \
     --pass-arg=asyncify-imports@env.spike_vsync_yield,env.host_disc_read,env.spike_play_movie -o "$S/$NAME.wasm"
+  # Asyncify's own code is large and unoptimised until this runs.
+  "$(em-config BINARYEN_ROOT)/bin/wasm-opt" "$S/$NAME.wasm" -g -O2 -o "$S/$NAME.wasm"
   echo "asyncify: sceGsSyncV yields to the host"
 fi
 echo "linked $S/$NAME.wasm from $(wc -l < "$S/$NAME-objects.txt" | tr -d ' ') recovered files"

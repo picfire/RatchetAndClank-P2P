@@ -77,7 +77,14 @@ function address4(bp, bw, x, y) { // nibble address
 }
 
 const lo32 = (v) => Number(v & 0xFFFFFFFFn);
-const bits = (v, at, width) => Number((v >> BigInt(at)) & ((1n << BigInt(width)) - 1n));
+const whole = new BigUint64Array(1), halves = new Uint32Array(whole.buffer);
+// Bits at .. at + width - 1 of a 64-bit register value, without BigInt arithmetic (width <= 32).
+function bits(v, at, width) {
+  whole[0] = v;
+  const low = at < 32 ? halves[0] >>> at : halves[1] >>> (at - 32);
+  const value = at < 32 && at + width > 32 ? low | halves[1] << (32 - at) : low;
+  return width === 32 ? value >>> 0 : value & ((1 << width) - 1);
+}
 
 // The rasterizer in WebAssembly (browser/gs-raster.c, `make browser-gs`): the same pixel pipeline
 // as the methods below, several times faster. When attached, GS memory lives in its memory and
@@ -148,7 +155,7 @@ export class GsRenderer {
       const flg = bits(tag, 58, 2), nreg = bits(tag, 60, 4) || 16;
       this.stats.packets += 1;
       if (pre && flg !== 2) this.write(0x00, BigInt(bits(tag, 47, 11)));
-      this.pending = { flg, regs, nreg, left: flg === 2 ? nloop * 16 : nloop * nreg, index: 0, words: nloop * nreg };
+      this.pending = { flg, regs: Array.from({ length: nreg }, (_, i) => bits(regs, 4 * i, 4)), nreg, left: flg === 2 ? nloop * 16 : nloop * nreg, index: 0, words: nloop * nreg };
       at = this.resume(bytes, view, at);
       if (eop && at >= bytes.length) break;
     }
@@ -164,12 +171,12 @@ export class GsRenderer {
       at += take;
     } else if (p.flg === 0) { // PACKED: p.left 128-bit register writes
       while (p.left > 0 && at + 16 <= bytes.length) {
-        this.packed(bits(p.regs, 4 * (p.index % p.nreg), 4), view.getBigUint64(at, true), view.getBigUint64(at + 8, true));
+        this.packed(p.regs[p.index % p.nreg], view, at);
         p.index += 1; p.left -= 1; at += 16;
       }
     } else { // REGLIST: p.left 64-bit register values, padded to a quadword
       while (p.left > 0 && at + 8 <= bytes.length) {
-        const descriptor = bits(p.regs, 4 * (p.index % p.nreg), 4);
+        const descriptor = p.regs[p.index % p.nreg];
         if (descriptor !== 0xE && descriptor !== 0xF) this.write(descriptor, view.getBigUint64(at, true));
         p.index += 1; p.left -= 1; at += 8;
       }
@@ -179,50 +186,44 @@ export class GsRenderer {
     return at;
   }
 
-  packed(descriptor, low, high) {
+  packed(descriptor, view, at) {
+    const word = (i) => view.getUint32(at + 4 * i, true);
     switch (descriptor) {
-      case 0x0: this.write(0x00, low); break; // PRIM
       case 0x1: // RGBA: r, g, b, a in the low byte of each word
-        this.rgbaq = { r: lo32(low) & 0xFF, g: Number(low >> 32n) & 0xFF, b: lo32(high) & 0xFF, a: Number(high >> 32n) & 0xFF, q: this.rgbaq.q };
+        this.rgbaq = { r: word(0) & 0xFF, g: word(1) & 0xFF, b: word(2) & 0xFF, a: word(3) & 0xFF, q: this.rgbaq.q };
         break;
       case 0x2: { // STQ
-        const f = new Float32Array(new Uint32Array([lo32(low), Number(low >> 32n), lo32(high)]).buffer);
-        this.st = { s: f[0], t: f[1] };
-        this.rgbaq.q = f[2];
+        this.st = { s: view.getFloat32(at, true), t: view.getFloat32(at + 4, true) };
+        this.rgbaq.q = view.getFloat32(at + 8, true);
         break;
       }
-      case 0x3: this.uv = { u: lo32(low) & 0x3FFF, v: Number(low >> 32n) & 0x3FFF }; break; // UV
+      case 0x3: this.uv = { u: word(0) & 0x3FFF, v: word(1) & 0x3FFF }; break; // UV
       case 0x4: { // XYZF2 (packed: x, y, z << 4, f; ADC bit 111)
-        const x = lo32(low) & 0xFFFF, y = Number(low >> 32n) & 0xFFFF;
-        const z = (lo32(high) >>> 4) & 0xFFFFFF, f = Number(high >> 36n) & 0xFF, adc = Number(high >> 47n) & 1;
-        this.fog = f;
-        this.vertex(x, y, z, !adc);
+        this.fog = (word(3) >>> 4) & 0xFF;
+        this.vertex(word(0) & 0xFFFF, word(1) & 0xFFFF, (word(2) >>> 4) & 0xFFFFFF, !((word(3) >>> 15) & 1));
         break;
       }
       case 0x5: { // XYZ2 (packed: x, y, z; ADC bit 111)
-        const x = lo32(low) & 0xFFFF, y = Number(low >> 32n) & 0xFFFF, z = lo32(high);
-        const adc = Number(high >> 47n) & 1;
-        this.vertex(x, y, z, !adc);
+        this.vertex(word(0) & 0xFFFF, word(1) & 0xFFFF, word(2), !((word(3) >>> 15) & 1));
         break;
       }
-      case 0xA: this.fog = Number(high >> 36n) & 0xFF; break; // FOG
+      case 0xA: this.fog = (word(3) >>> 4) & 0xFF; break; // FOG
       case 0xD: { // XYZ3: never kicks
-        const x = lo32(low) & 0xFFFF, y = Number(low >> 32n) & 0xFFFF;
-        this.vertex(x, y, lo32(high), false);
+        this.vertex(word(0) & 0xFFFF, word(1) & 0xFFFF, word(2), false);
         break;
       }
       case 0xC: { // XYZF3
-        const x = lo32(low) & 0xFFFF, y = Number(low >> 32n) & 0xFFFF;
-        this.vertex(x, y, (lo32(high) >>> 4) & 0xFFFFFF, false);
+        this.vertex(word(0) & 0xFFFF, word(1) & 0xFFFF, (word(2) >>> 4) & 0xFFFFFF, false);
         break;
       }
-      case 0xE: this.write(Number(high & 0xFFn), low); break; // A+D
+      case 0xE: this.write(word(2) & 0xFF, view.getBigUint64(at, true)); break; // A+D
       case 0xF: break; // NOP
-      default: this.write(descriptor, low); // TEX0_1/2, CLAMP_1/2 as plain registers
+      default: this.write(descriptor, view.getBigUint64(at, true)); // PRIM, TEX0_1/2, CLAMP_1/2 as plain registers
     }
   }
 
   write(address, value) {
+    if (address === 0x00 || address > 0x05) this.drawState = this.vertexState = null; // 1-5 only carry vertex data
     switch (address) {
       case 0x00: this.prim = value; this.queue = []; break; // PRIM
       case 0x01: this.rgbaq = { r: bits(value, 0, 8), g: bits(value, 8, 8), b: bits(value, 16, 8), a: bits(value, 24, 8),
@@ -417,15 +418,16 @@ export class GsRenderer {
 
   // ---- Vertices and primitives ----
   vertex(x, y, z, kick) {
-    const context = bits(this.prim, 9, 1);
-    this.context = context;
-    const offset = this.reg.get(context ? 0x19 : 0x18) ?? 0n;
-    const v = { x: (x - bits(offset, 0, 16)) / 16, y: (y - bits(offset, 32, 16)) / 16, z,
+    if (!this.vertexState) {
+      this.context = bits(this.prim, 9, 1);
+      const offset = this.reg.get(this.context ? 0x19 : 0x18) ?? 0n, type = bits(this.prim, 0, 3);
+      this.vertexState = { type, need: [1, 2, 2, 3, 3, 3, 2, 0][type], x: bits(offset, 0, 16), y: bits(offset, 32, 16) };
+    }
+    const { type, need, x: offsetX, y: offsetY } = this.vertexState;
+    const v = { x: (x - offsetX) / 16, y: (y - offsetY) / 16, z,
       r: this.rgbaq.r, g: this.rgbaq.g, b: this.rgbaq.b, a: this.rgbaq.a, q: this.rgbaq.q,
       s: this.st.s, t: this.st.t, u: this.uv.u / 16, vv: this.uv.v / 16, f: this.fog };
     this.queue.push(v);
-    const type = bits(this.prim, 0, 3);
-    const need = [1, 2, 2, 3, 3, 3, 2, 0][type];
     if (need === 0) { this.queue = []; return; }
     if (this.queue.length < need) return;
     if (kick) this.draw(type);
@@ -436,8 +438,9 @@ export class GsRenderer {
     else this.queue = [];
   }
 
-  // The drawing state of the current context, decoded once per primitive.
+  // The drawing state of the current context, decoded again only after a register changed.
   state() {
+    if (this.drawState) return this.drawState;
     const c = this.context;
     // PRMODECONT AC = 1 (the default): attributes from PRIM; 0: from PRMODE.
     const ac = this.reg.has(0x1A) ? bits(this.reg.get(0x1A), 0, 1) : 1;
@@ -470,6 +473,7 @@ export class GsRenderer {
       const key = `psm 0x${s.texture.psm.toString(16)} tfx ${s.texture.tfx}`;
       this.stats.formats.set(key, (this.stats.formats.get(key) ?? 0) + 1);
     }
+    this.drawState = s;
     return s;
   }
 
@@ -523,16 +527,19 @@ export class GsRenderer {
   }
 
   drawNative(type, q, s) {
-    const st = this.nativeState;
-    STATE_FIELDS.forEach((name, i) => { st[i] = s[name] | 0; });
-    const t = s.texture;
-    TEXTURE_FIELDS.forEach((name, i) => { st[STATE_FIELDS.length + i] = t ? (t[name] | 0) : 0; });
-    const texa = this.reg.get(0x3B) ?? 0n;
-    st[STATE_FIELDS.length + TEXTURE_FIELDS.length] = this.clut ? 1 : 0;
-    st[STATE_FIELDS.length + TEXTURE_FIELDS.length + 1] = bits(texa, 0, 8);
-    st[STATE_FIELDS.length + TEXTURE_FIELDS.length + 2] = bits(texa, 32, 8);
-    this.nativeLodK[0] = t ? t.lodK : 0;
-    if (this.clut && this.clut !== this.nativeClut) this.nativeClut.set(this.clut);
+    if (this.nativeDrawn !== s) {
+      this.nativeDrawn = s;
+      const st = this.nativeState;
+      STATE_FIELDS.forEach((name, i) => { st[i] = s[name] | 0; });
+      const t = s.texture;
+      TEXTURE_FIELDS.forEach((name, i) => { st[STATE_FIELDS.length + i] = t ? (t[name] | 0) : 0; });
+      const texa = this.reg.get(0x3B) ?? 0n;
+      st[STATE_FIELDS.length + TEXTURE_FIELDS.length] = this.clut ? 1 : 0;
+      st[STATE_FIELDS.length + TEXTURE_FIELDS.length + 1] = bits(texa, 0, 8);
+      st[STATE_FIELDS.length + TEXTURE_FIELDS.length + 2] = bits(texa, 32, 8);
+      this.nativeLodK[0] = t ? t.lodK : 0;
+      if (this.clut && this.clut !== this.nativeClut) this.nativeClut.set(this.clut);
+    }
     const count = type === 6 ? 2 : type >= 3 ? 3 : type === 0 ? 1 : 2;
     const vs = this.nativeVertices;
     for (let i = 0; i < count; i++) {
@@ -693,12 +700,22 @@ export class GsRenderer {
     if (writeZ && !s.zmsk && s.zte) this.writePixel(s.zpsm, s.zbp, s.fbw, x, y, z);
   }
 
-  // The context-1 frame buffer being drawn (FRAME_1), as framebuffer() reads a displayed one.
-  frameBufferRgba(width, height) {
+  // The context-1 frame buffer being drawn (FRAME_1), named as DISPFB names a displayed one.
+  frameBuffer() {
     const frame = this.reg.get(0x4C) ?? 0n;
-    const asDispfb = BigInt(bits(frame, 0, 9)) | (BigInt(bits(frame, 16, 6)) << 9n) | (BigInt(bits(frame, 24, 5)) << 15n);
-    return { fbp: bits(frame, 0, 9), dispfb: asDispfb, rgba: this.framebuffer(asDispfb, width, height) };
+    return { fbp: bits(frame, 0, 9), dispfb: BigInt(bits(frame, 0, 9)) | (BigInt(bits(frame, 16, 6)) << 9n) | (BigInt(bits(frame, 24, 5)) << 15n) };
   }
+
+  frameBufferRgba(width, height) {
+    const frame = this.frameBuffer();
+    return { ...frame, rgba: this.framebuffer(frame.dispfb, width, height) };
+  }
+
+  // What the game draws from here on, as a 512 x 416 layer over whatever is below it (gs-raster.c
+  // gs_overlay: premultiplied RGBA). Needs the WebAssembly rasterizer.
+  beginOverlay() { this.native?.gs_overlay_begin(this.frameBuffer().fbp * 32); }
+  endOverlay() { this.native?.gs_overlay_end(); }
+  overlay() { return new Uint8Array(this.native.memory.buffer, this.native.gs_overlay(), 512 * 416 * 4); }
 
   // The displayed picture: the frame buffer DISPFB names (FBP in 2048-word pages, FBW, PSM,
   // DBX/DBY), width x height pixels, as RGBA bytes with alpha forced opaque.

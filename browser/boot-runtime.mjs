@@ -24,31 +24,12 @@ import { GsRenderer } from './gs-renderer.mjs';
 import { demuxPss } from './pss.mjs';
 import { decodePs2Adpcm } from './ps2-adpcm.mjs';
 import { parseVif, readChain } from './spike/display-list.mjs';
+import { audioClock, STREAM_COMMANDS, VagStreams, WebAudioStreams } from './vag-streams.mjs';
 
 const ASYNCIFY_DATA = 0x90000, ASYNCIFY_END = 0xE0000;
 const SECTOR_BYTES = 2048;
-// PS2 SPU ADPCM, one channel, continuing from `history` (the last two samples) so consecutive
-// chunks of one stream decode as one. Same filter table as ps2-adpcm.mjs; a block whose flags
-// byte has bit 0 set (end) ends the data.
-const ADPCM_F0 = [0, 60, 115, 98, 122], ADPCM_F1 = [0, 0, -52, -55, -60];
-function decodeAdpcmChunk(data, history) {
-  const blocks = Math.floor(data.length / 16), out = new Float32Array(blocks * 28);
-  let n = 0;
-  for (let b = 0; b < blocks; b++) {
-    const at = b * 16, predictor = Math.min(data[at] >> 4, 4), shift = data[at] & 15;
-    for (let i = 0; i < 28; i++) {
-      const byte = data[at + 2 + (i >> 1)];
-      let nibble = (i & 1 ? byte >> 4 : byte & 15) << 12;
-      if (nibble & 0x8000) nibble -= 0x10000;
-      let v = (nibble >> shift) + ((history[0] * ADPCM_F0[predictor] + history[1] * ADPCM_F1[predictor]) >> 6);
-      v = v > 32767 ? 32767 : v < -32768 ? -32768 : v;
-      history[1] = history[0]; history[0] = v;
-      out[n++] = v / 32768;
-    }
-    if (data[at + 1] & 1) break;
-  }
-  return out.subarray(0, n);
-}
+// The console's vertical syncs per second (NTSC); a frame may come this much early.
+const VSYNC_MS = 1000 / 60, VSYNC_EARLY_MS = 4;
 
 const MAIN = 'FUN_0012d9d8'; // run_game_main_loop, what crt0 calls
 // Level programs built for the browser: entry address (the first chunk id parse_bin returns,
@@ -59,13 +40,18 @@ const LEVEL_LOAD = 0x173E00; // the level program's buffer descriptor (D_L00_001
 class Handover extends Error {}
 
 export class BootRuntime {
-  constructor({ module, reader, decoder, elf, padButtons, padSticks, onFrame, onMovie, onMovieFrame, onProgram, mpeg2, audioContext, loadWorld, log }) {
+  constructor({ module, reader, decoder, elf, padButtons, padSticks, onFrame, onMovie, onMovieEnd, onMovieFrame, onProgram, mpeg2, audioContext, loadWorld, loadTitleWorld, log }) {
     this.loadWorld = loadWorld ?? null; // async () => WorldRenderer, started when a level program takes over
+    // async (planet) => WorldRenderer for the title screen's scene (title-planet.mjs), started at
+    // the boot program's first world pass.
+    this.loadTitleWorld = loadTitleWorld ?? null;
     this.world = null;
     this.worldPasses = 0;
     this.onMovieFrame = onMovieFrame ?? (() => {});
     this.mpeg2 = mpeg2 ?? null; // mpeg2.wasm exports
     this.audioContext = audioContext ?? null;
+    this.streams = new VagStreams({ clock: audioClock(this.audioContext),
+      output: this.audioContext && new WebAudioStreams({ context: this.audioContext, reader, log: (text) => this.log(text) }) });
     this.onProgram = onProgram ?? (() => {});
     this.entry = MAIN;
     this.program = 'boot';
@@ -75,6 +61,7 @@ export class BootRuntime {
     this.padSticks = padSticks ?? (() => 0x80808080);
     this.onFrame = onFrame ?? (() => {});
     this.onMovie = onMovie ?? (() => {});
+    this.onMovieEnd = onMovieEnd ?? (() => {});
     this.log = log ?? ((text) => console.log(text));
     this.gs = new GsRenderer();
     this.frames = 0;
@@ -117,6 +104,7 @@ export class BootRuntime {
 
   bytes() { return new Uint8Array(this.memory.buffer); }
   view() { return new DataView(this.memory.buffer); }
+  words(at, count) { return Array.from(new Int32Array(this.memory.buffer, at, count)); }
   cString(at) { const b = this.bytes(); let end = at; while (b[end]) end++; return new TextDecoder().decode(b.subarray(at, end)); }
 
   copyElf(elf) {
@@ -168,15 +156,8 @@ export class BootRuntime {
       case 'spike_debug_print': return (at) => this.log(`game: ${this.cString(at).replace(/\n$/, '')}`);
       case 'spike_deferred': return (nameAt) => { const key = this.cString(nameAt); this.deferred.set(key, (this.deferred.get(key) ?? 0) + 1); };
       case 'spike_unimplemented_rpc': return (server, fn) => { throw new Error(`IOP RPC server 0x${(server >>> 0).toString(16)} is not implemented (function ${fn})`); };
-      case 'spike_stream_play': return (handle, location, size, word2, word3, word4) => {
-        if ((this.streamLog ??= []).length < 40) this.streamLog.push({ frame: this.frames, handle: handle.toString(16), location, size, w2: (word2 >>> 0).toString(16), w3: (word3 >>> 0).toString(16), w4: (word4 >>> 0).toString(16) });
-        // snd_play_vag_stream_by_loc_ex_cb's payload: word 2 = (volume << 16) | left, word 3 =
-        // (flags << 16) | right. The music and dialogue calls (music_start_track_*) pass the track
-        // volume (0x400 = full) in the argument the recovered C names "pitch", and 0 / 0 for left /
-        // right (no pan).
-        this.playStream(handle, location, size, (word2 >>> 16) & 0xFFFF, word2 & 0xFFFF, word3 & 0xFFFF);
-      };
-      case 'spike_stream_control': return (handle, action) => { this.controlStream(handle, action); };
+      case 'spike_stream_play': return (at, bytes, rate) => this.streams.play(this.words(at, 7), bytes, rate);
+      case 'spike_stream_command': return (command, at, count) => (STREAM_COMMANDS.has(command) ? this.streams.command(command, this.words(at, count)) : 0);
       case 'spike_note_bad_segment': return (start, end) => {
         const v = this.view(), f = (a) => v.getFloat32(a, true);
         const frames = (new Error().stack ?? '').split('\n').map((l) => l.match(/at (?:\w+\.wasm\.)?([\w.$]+) \(.*wasm-function/)?.[1]).filter(Boolean).slice(1, 8);
@@ -184,7 +165,8 @@ export class BootRuntime {
       };
       case 'spike_world_pass': return () => {
         // services.c tfrag_proc: the level's world, drawn by the browser renderer into this frame.
-        if (!this.world || this.program === 'boot') return;
+        if (this.program === 'boot' && !this.world) { this.startTitleWorld(); return; }
+        if (!this.world) return;
         this.worldPasses += 1;
         if (this.gs.skyPending) this.finishSkyLayer();
         if (this.trace) this.trace.push('W');
@@ -199,7 +181,9 @@ export class BootRuntime {
           // canvas at the page's resolution; what the game draws after this is the foreground.
           // The game draws each frame in one buffer and its final pass (the softening copy) puts it
           // in the displayed one, so the snapshot is of the drawing buffer.
-          this.background = { ...this.gs.frameBufferRgba(this.world.width, this.world.height), frame: this.frames };
+          if (this.skyMarkFrame !== this.frames || this.skyLayer?.frame !== this.frames) this.finishSkyLayer(); // no sky mark in this list
+          this.background = { ...this.gs.frameBuffer(), frame: this.frames };
+          this.overlayReady = true;
           if (this.showDrawBuffer) this.gs.displaySourceTbp = this.background.fbp * 32;
           const drawStart = performance.now();
           this.world.decompressCopy ??= (address) => this.decompressCopy(address);
@@ -239,6 +223,9 @@ export class BootRuntime {
   // ADPCM) through Web Audio. Returns when the movie ends or START skips it (ASSUMED: skipping is
   // a convenience here; the original player's handling of the pad is not reproduced).
   async playMovie(sector, bytes, channel) {
+    // A movie (the title's gameplay demos after its idle time, level intros) covers the whole
+    // picture: the 3D layer and its snapshots are dropped until the game's next world pass.
+    this.background = this.skyLayer = null;
     this.onMovie(sector, bytes, channel);
     if (!this.mpeg2) return 0;
     const sectors = Math.ceil(bytes / SECTOR_BYTES);
@@ -287,6 +274,7 @@ export class BootRuntime {
       if (frame) this.onMovieFrame(new Uint8Array(m.memory.buffer, m.mpeg2_output(), width * height * 4), width, height);
     }
     if (source) { try { source.stop(); } catch { /* already ended */ } }
+    this.onMovieEnd();
     return 0;
   }
 
@@ -298,11 +286,26 @@ export class BootRuntime {
       const now = performance.now(), t = this.timing;
       t.frames += 1; t.period += now - (t.last ?? now); t.last = now;
     }
+    this.gs.endOverlay(); // the next frame's drawing starts after this
     this.onFrame(this);
     if (this.trace) { this.traces = [...(this.traces ?? []).slice(-3), this.trace.filter(Boolean).join('').replace(/D+/g, (m) => `D${m.length}`).replace(/M+/g, (m) => `M${m.length}`)]; this.trace = []; }
     this.gs.phase = 'before-world';
     this.gs.afterSky = false;
-    return new Promise((resolve) => requestAnimationFrame(() => resolve(0)));
+    return this.nextVsync();
+  }
+
+  // The console's 60 vertical syncs a second, whatever the display's rate: a 120 Hz display would
+  // otherwise run the game at double speed. Behind schedule (a slow frame), the count starts again.
+  nextVsync() {
+    return new Promise((resolve) => {
+      const wait = (now) => {
+        const due = this.vsyncDue ?? now;
+        if (now < due - VSYNC_EARLY_MS) { requestAnimationFrame(wait); return; }
+        this.vsyncDue = (now - due > VSYNC_MS ? now : due) + VSYNC_MS;
+        resolve(0);
+      };
+      requestAnimationFrame(wait);
+    });
   }
 
   // The program parse_bin has just copied in (boot program only): level_root's first chunk
@@ -340,6 +343,8 @@ export class BootRuntime {
     this.exports = instance.exports;
     this.memory = memory;
     this.program = `level ${program.level}`;
+    // The title scene's world is the boot program's; the level brings its own.
+    if (this.world) { this.world.dispose?.(); this.world = null; this.background = this.skyLayer = null; }
     if (this.loadWorld && program.level === 0) {
       this.loadWorld().then((world) => { this.world = world; this.log(`world renderer ready: ${Math.round(world.triangles)} triangles`); })
         .catch((error) => this.log(`world renderer could not load: ${error.message}`));
@@ -385,6 +390,23 @@ export class BootRuntime {
     return size;
   }
 
+  // The title screen's 3D scene (transition_default_draw draws Ratchet's garage with the level
+  // renderers): read once from the scene's WAD (title-planet.mjs) and drawn by the world renderer
+  // from then on, with the boot program's camera and moby table.
+  startTitleWorld() {
+    if (!this.loadTitleWorld || this.titleWorldStarted) return;
+    this.titleWorldStarted = true;
+    import('./title-planet.mjs').then(({ readTitlePlanet }) => {
+      const planet = readTitlePlanet(this.view(), (address) => this.decompressCopy(address));
+      if (!planet) throw new Error('the title scene is not loaded');
+      return this.loadTitleWorld(planet);
+    }).then((world) => {
+      if (this.program !== 'boot') { world.dispose?.(); return; }
+      this.world = world;
+      this.log(`title scene ready: ${Math.round(world.triangles)} triangles`);
+    }).catch((error) => this.log(`title scene could not load: ${error.message}`));
+  }
+
   // A WAD stream in game memory, decompressed into a fresh array (game memory is not written);
   // the world renderer uses it for gadget classes (compressed_class_resources).
   decompressCopy(source) {
@@ -422,7 +444,8 @@ export class BootRuntime {
         if (this.vu1StartFrame !== this.frames) { this.vu1StartFrame = this.frames; this.vu1Starts = 0; }
         this.vu1Starts += 1;
       }
-      if (/^MSC/.test(record.name) && this.vu1Starts === 2 && this.world && this.program !== 'boot' && this.skyMarkFrame !== this.frames) {
+      // The title screen's scene (boot program) has the same order: D45 M1 D1 M8 D35 per frame.
+      if (/^MSC/.test(record.name) && this.vu1Starts === 2 && this.world && this.skyMarkFrame !== this.frames) {
         this.skyMarkFrame = this.frames;
         // The sky continues past this start with a few more layers (3D, Z test ALWAYS, no Z write;
         // gs-renderer.mjs skyPrimitive): the sky layer is taken just before the first primitive
@@ -436,88 +459,13 @@ export class BootRuntime {
     }
   }
 
-  // The game's VAG streams (989snd command 0x2C: music tracks, voice lines), played from the disc.
-  // A stream is a VAGp file at the disc sector `location` (big-endian data size at +0x0C, sample
-  // rate at +0x10, data from +0x30), or headerless PS2 ADPCM of `size` bytes whose rate is the
-  // rate is ASSUMED to be 48 kHz. Mono, at the request's volume (see spike_stream_play). Decoded in chunks of about two seconds, each queued right after the last, so a long
-  // track starts at once and never stalls the game.
-  async playStream(handle, location, size, volume, left, right) {
-    const ctx = this.audioContext;
-    if (!ctx || location <= 0) return;
-    this.controlStream(handle, 0);
-    const stream = { stopped: false, paused: false, sources: new Set(), gainL: ctx.createGain(), gainR: ctx.createGain(), merger: ctx.createChannelMerger(2) };
-    (this.streams ??= new Map()).set(handle, stream);
-    // Volume 0x400 = full; left / right pan when either is set (0x3FFF full), else centred.
-    const master = Math.min(1, Math.max(0, volume / 0x400)) * 0.8;
-    const pan = (v) => Math.min(1, Math.max(0, (v & 0x7FFF) / 0x3FFF));
-    const panned = left || right;
-    stream.gainL.gain.value = master * (panned ? pan(left) : 1);
-    stream.gainR.gain.value = master * (panned ? pan(right) : 1);
-    stream.gainL.connect(stream.merger, 0, 0); stream.gainR.connect(stream.merger, 0, 1); stream.merger.connect(ctx.destination);
-    const SECTOR = 2048;
-    const first = await this.reader.readSectors(location, 1);
-    let bytes = size, rate = 48000, offset = 0; // a stream without a VAGp header: ASSUMED 48 kHz
-    if (first[0] === 0x56 && first[1] === 0x41 && first[2] === 0x47 && first[3] === 0x70) {
-      const be = (o) => ((first[o] << 24) | (first[o + 1] << 16) | (first[o + 2] << 8) | first[o + 3]) >>> 0;
-      bytes = be(12); offset = 0x30;
-      const headerRate = be(16);
-      if (headerRate >= 8000 && headerRate <= 96000) rate = headerRate;
-    }
-    if (!(bytes > 0) || !(rate >= 4000 && rate <= 96000)) return;
-    const history = [0, 0];
-    let at = 0, when = ctx.currentTime + 0.05;
-    const CHUNK = 16 * 28 * 128 * 4; // bytes of ADPCM per piece (about 2 s at 48 kHz)
-    while (at < bytes && !stream.stopped) {
-      const take = Math.min(CHUNK, bytes - at);
-      const startSector = location + Math.floor((offset + at) / SECTOR), skip = (offset + at) % SECTOR;
-      const raw = await this.reader.readSectors(startSector, Math.ceil((skip + take) / SECTOR));
-      if (stream.stopped) break;
-      const samples = decodeAdpcmChunk(raw.subarray(skip, skip + take), history);
-      at += take;
-      if (!samples.length) break;
-      const buffer = ctx.createBuffer(1, samples.length, rate);
-      buffer.copyToChannel(samples, 0);
-      const source = ctx.createBufferSource();
-      source.buffer = buffer;
-      source.connect(stream.gainL); source.connect(stream.gainR);
-      when = Math.max(when, ctx.currentTime + 0.02);
-      source.start(when);
-      when += buffer.duration;
-      stream.sources.add(source);
-      source.onended = () => stream.sources.delete(source);
-      // Keep about four seconds decoded ahead of the playhead.
-      while (!stream.stopped && when - ctx.currentTime > 4) await new Promise((resolve) => setTimeout(resolve, 250));
-    }
-  }
-
-  controlStream(handle, action) {
-    const ctx = this.audioContext;
-    if (!this.streams || !ctx) return;
-    const targets = handle === -1 ? [...this.streams.keys()] : [handle];
-    for (const h of targets) {
-      const stream = this.streams.get(h);
-      if (!stream) continue;
-      if (action === 0) {
-        stream.stopped = true;
-        for (const source of stream.sources) { try { source.stop(); } catch { /* already ended */ } }
-        stream.merger.disconnect();
-        this.streams.delete(h);
-      } else {
-        // pause / continue: silence and restore (the IOP holds the stream's position; here the
-        // queued audio keeps running underneath, which only matters for long pauses)
-        const on = action === 2;
-        stream.merger.disconnect();
-        if (on) stream.merger.connect(ctx.destination);
-      }
-    }
-  }
-
   // The sky layer for this frame (above): the frame buffer as it stands, then the world's depth
   // into the Z buffer so the game's later 3D drawing (effects) hides behind the world.
   finishSkyLayer() {
     this.gs.skyPending = false;
     this.skyLayer = { ...this.gs.frameBufferRgba(this.world.width, this.world.height), frame: this.frames };
     this.gs.afterSky = true;
+    this.gs.beginOverlay();
     if (this.worldDepth && this.frames - this.worldDepth.frame <= 4) this.gs.blitZ(this.worldDepth.packed, this.world.width, this.world.height);
   }
 

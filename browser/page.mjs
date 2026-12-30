@@ -1,6 +1,6 @@
-// The boot program page: runs main from the user's disc image (boot-runtime.mjs) and shows the
-// frames the game's GS packets draw.
+// The page: runs the game from the user's disc image (boot-runtime.mjs) and shows its frames.
 import { BootRuntime } from './boot-runtime.mjs';
+import { FrontLayer } from './front-layer.mjs';
 import { GsRenderer } from './gs-renderer.mjs';
 import { IsoReader } from './iso-reader.mjs';
 
@@ -9,9 +9,9 @@ const canvas = document.getElementById('screen');
 const context2d = canvas.getContext('2d');
 const worldCanvas = document.getElementById('world');
 const frontCanvas = document.getElementById('front');
-const frontContext = frontCanvas.getContext('2d');
-const frontImage = frontContext.createImageData(512, 416);
+let front = null; // made when a disc is chosen, so a browser without WebGL gets a message
 const say = (text) => { status.textContent = text; };
+const start = document.getElementById('start');
 
 // Keyboard and gamepad -> DualShock buttons (include/rnc/input/pad_state.h bit order).
 const PAD = { l2: 0x0001, r2: 0x0002, l1: 0x0004, r1: 0x0008, triangle: 0x0010, circle: 0x0020, cross: 0x0040,
@@ -38,14 +38,17 @@ setInterval(() => {
   const t = globalThis.rncBoot?.timing;
   if (!t || !t.frames) return;
   const n = t.frames, frame = t.period / n;
-  perf.textContent = `${(1000 / frame).toFixed(1)} fps   ${frame.toFixed(1)} ms/frame\nGS rasterizer ${(t.gs / n).toFixed(1)} ms\n3D world      ${(t.world / n).toFixed(1)} ms\ngame + page   ${Math.max(0, frame - (t.gs + t.world) / n).toFixed(1)} ms`;
+  perf.textContent = `${(1000 / frame).toFixed(1)} fps   ${frame.toFixed(1)} ms/frame   #${globalThis.rncBoot.frames}\nGS rasterizer ${(t.gs / n).toFixed(1)} ms\n3D world      ${(t.world / n).toFixed(1)} ms\ngame + page   ${Math.max(0, frame - (t.gs + t.world) / n).toFixed(1)} ms`;
   t.frames = 0; t.period = 0; t.gs = 0; t.world = 0;
 }, 1000);
 addEventListener('keydown', (event) => {
   if (event.code !== 'KeyF' || event.repeat) return;
-  const stage = document.getElementById('stage');
-  if (document.fullscreenElement) document.exitFullscreen?.(); else stage.requestFullscreen?.();
+  toggleFullscreen();
 });
+function toggleFullscreen() {
+  if (document.fullscreenElement) document.exitFullscreen?.(); else document.getElementById('stage').requestFullscreen?.();
+}
+document.getElementById('fullscreen').addEventListener('click', (event) => { toggleFullscreen(); event.currentTarget.blur(); });
 addEventListener('keydown', (event) => { if (KEYS[event.code]) { keys |= KEYS[event.code]; event.preventDefault(); } });
 addEventListener('keyup', (event) => { if (KEYS[event.code]) keys &= ~KEYS[event.code]; });
 const GAMEPAD = [PAD.cross, PAD.circle, PAD.square, PAD.triangle, PAD.l1, PAD.r1, PAD.l2, PAD.r2, PAD.select, PAD.start,
@@ -60,6 +63,7 @@ addEventListener('keyup', (event) => held.delete(event.code));
 let mouseX = 0, mouseY = 0, lookX = 0, lookY = 0;
 const MOUSE_GAIN = 0.045;
 document.getElementById('stage').addEventListener('click', () => {
+  if (!start.hidden) return;
   if (document.pointerLockElement !== document.getElementById('stage')) document.getElementById('stage').requestPointerLock?.();
 });
 addEventListener('mousemove', (event) => {
@@ -109,8 +113,9 @@ async function instantiate(url) {
 }
 
 document.getElementById('disc').addEventListener('change', async (event) => {
-  const file = event.target.files?.[0];
+  const input = event.target, file = input.files?.[0];
   if (!file) return;
+  input.disabled = true; // one game at a time: a second would play over the first
   // Created here, inside the file-picker gesture, before any await: browsers only let audio start
   // from a user gesture. Any later key press or click also resumes it.
   const audioContext = new AudioContext();
@@ -118,15 +123,17 @@ document.getElementById('disc').addEventListener('change', async (event) => {
   const wake = () => { if (audioContext.state !== 'running') audioContext.resume().catch(() => {}); };
   addEventListener('keydown', wake);
   addEventListener('pointerdown', wake);
+  // The browser stops the game's frames in a hidden tab, so its sound stops too.
+  addEventListener('visibilitychange', () => { if (document.hidden) audioContext.suspend(); else wake(); });
   try {
-    say('Opening the disc image...');
+    front ??= new FrontLayer(frontCanvas);
+    say('Opening the disc image');
     const reader = new IsoReader(file);
     await reader.open();
     const { entry } = await reader.verifyBoot();
     const elf = await reader.readFile(entry);
-    say('Loading the GS rasterizer (gs-raster.wasm)...');
+    say('Loading the game');
     await GsRenderer.loadNative(await (await fetch('./gs-raster.wasm', { cache: 'no-cache' })).arrayBuffer());
-    say('Loading the boot program (boot.wasm)...');
     const [module, decoder, mpeg2] = await Promise.all([WebAssembly.compileStreaming(fetch('./boot.wasm', { cache: 'no-cache' })),
       instantiate('./planet-wad.wasm'), instantiate('./mpeg2.wasm')]);
     // The level's static world (world-renderer.mjs), loaded when the game enters Veldin.
@@ -136,46 +143,50 @@ document.getElementById('disc').addEventListener('change', async (event) => {
       runtime.runtime_init?.();
       return WorldRenderer.load(reader, { runtime, wad, planetWad }, document.getElementById('world'));
     };
+    const loadTitleWorld = async (planet) => {
+      const { WorldRenderer } = await import('./world-renderer.mjs');
+      return WorldRenderer.fromTitle(planet, document.getElementById('world'));
+    };
     const image = context2d.createImageData(512, 416);
-    let heroHidden = 0, worldHidden = 0;
+    let heroHidden = 0, worldHidden = 0, skyShown = null;
     const report = (body) => fetch('/__report', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).catch(() => {});
-    let shown = 0;
     const runtime = await BootRuntime.create({
-      module, reader, decoder, elf, padButtons, padSticks, mpeg2, audioContext, loadWorld,
+      module, reader, decoder, elf, padButtons, padSticks, mpeg2, audioContext, loadWorld, loadTitleWorld,
       onMovieFrame: (rgba, width, height) => {
+        worldCanvas.style.visibility = 'hidden';
+        front.clear();
+        skyShown = null;
         const frame = width === 512 && height === 416 ? image : context2d.createImageData(width, height);
         frame.data.set(rgba);
         context2d.putImageData(frame, 0, 0);
       },
       onFrame: (rt) => {
-        const picture = rt.picture(512, 416);
-        const v = rt.view();
-        const dispfb = v.getUint32(0x12000090, true) || v.getUint32(0x12000070, true);
         // The sky as it was at the first VU1 program start (boot-runtime.mjs), else at the world pass.
         // Layered while the game keeps running its world pass. A slow game frame can span several
         // vsyncs, so up to 20 frames since the last pass still count (the 3D layer blinking off,
         // hero and all, was the old 3-frame limit); the sky snapshot belongs with the latest pass.
-        const bg = rt.skyLayer && rt.background && rt.skyLayer.frame >= rt.background.frame - 1 ? rt.skyLayer : rt.background;
+        const bg = rt.background && rt.skyLayer;
         const layered = bg && rt.frames - bg.frame <= 20;
-        void dispfb;
         worldCanvas.style.visibility = layered ? 'visible' : 'hidden';
         if (layered) {
-          // Background: the frame as it was at the world pass. Foreground: every pixel the game
-          // changed after it (HUD, text, effects); the rest is left transparent over the world.
-          image.data.set(bg.rgba);
-          const final32 = new Uint32Array(picture.buffer), bg32 = new Uint32Array(bg.rgba.buffer), out32 = new Uint32Array(frontImage.data.buffer);
-          // Both come from the same draw buffer (the softening pass and the stretch to the display
-          // buffer are skipped), so an unchanged pixel is exactly equal.
-          for (let i = 0; i < out32.length; i++) { const a = final32[i]; out32[i] = a === bg32[i] ? 0 : a; }
-          frontContext.putImageData(frontImage, 0, 0);
+          // Behind the world: the sky. Over it: what the game drew after the sky (HUD, text, glass,
+          // smoke), with how much of the world shows through each pixel (gs-raster.c gs_overlay).
+          // Both change only when the game has finished a frame.
+          if (rt.overlayReady && bg !== skyShown) {
+            image.data.set(bg.rgba);
+            context2d.putImageData(image, 0, 0);
+            front.show(rt.gs.overlay());
+            skyShown = bg;
+          }
+          rt.overlayReady = false;
         } else {
-          image.data.set(picture);
-          frontContext.clearRect(0, 0, 512, 416);
+          image.data.set(rt.picture(512, 416));
+          context2d.putImageData(image, 0, 0);
+          front.clear();
+          skyShown = null;
         }
-        context2d.putImageData(image, 0, 0);
-        if (++shown % 60 === 0) say(`Running the game (${rt.program} program): frame ${rt.frames}.`);
         // Report the hero vanishing in gameplay: hidden for 30 frames in a row (once per spell).
-        const heroStatus = layered ? rt.world?.heroStatus : null;
+        const heroStatus = layered && rt.program !== 'boot' ? rt.world?.heroStatus : null;
         if (heroStatus && heroStatus !== 'drawn' && !heroStatus.startsWith('hidden by the game')) {
           if (++heroHidden === 30) report({ message: `hero not drawn for 30 frames: ${heroStatus}`, frame: rt.frames, program: rt.program, kind: 'hero-hidden' });
         } else heroHidden = 0;
@@ -184,16 +195,23 @@ document.getElementById('disc').addEventListener('change', async (event) => {
           if (++worldHidden === 30) report({ message: `3D world not drawn for 30 frames (last world pass at frame ${bg?.frame ?? '?'})`, frame: rt.frames, program: rt.program, kind: 'world-hidden' });
         } else worldHidden = 0;
       },
-      onProgram: (program) => say(`The game loaded level ${program.level}'s program: switching to it (${program.url})...`),
-      onMovie: (sector, bytes) => say(`Playing the game's movie (disc sector ${sector}, ${(bytes / 1048576).toFixed(1)} MB). Enter (START) skips.`),
+      onProgram: (program) => say(`Loading level ${program.level}`),
+      onMovie: () => say('Press Enter to skip the movie'),
+      onMovieEnd: () => say(''),
     });
     globalThis.rncBoot = runtime; // for inspection from the console and page tests
     runtime.gs.skipFrameFeedback = true; // sharp picture, less GS work (gs-renderer.mjs)
     runtime.showDrawBuffer = true; // gameplay shows the draw buffer, not the stretched copy (boot-runtime.mjs)
-    say('Running main...');
+    start.hidden = true;
+    say('');
     await runtime.run();
-    say('main returned.');
+    say('The game ended');
   } catch (error) {
+    input.disabled = false;
+    input.value = '';
+    if (globalThis.rncBoot) document.getElementById('start-title').textContent = 'The game stopped';
+    start.hidden = false;
+    if (!globalThis.rncBoot) { say(`Could not start: ${error.message}`); console.error(error); return; }
     // Where the game stopped: the innermost WebAssembly functions (their names are the game's labels).
     // The stopping functions: Chrome writes "at level.wasm.NAME (...wasm-function...)", Safari "NAME@level.wasm:wasm-function[..]".
     const where = (error.stack ?? '').split('\n').map((line) => line.match(/at (?:\w+\.wasm\.)?([\w.$]+) \(.*wasm-function/)?.[1] ?? line.match(/^([\w.$]+)@[^@]*wasm-function/)?.[1]).filter(Boolean).slice(0, 6);

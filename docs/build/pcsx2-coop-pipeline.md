@@ -19,9 +19,7 @@ Each player runs their own PCSX2, BIOS dump, and disc image. The recovered
 source supplies addresses and struct layouts; `coop/game-memory.mjs` names the
 header each one came from.
 
-The native browser route is paused; see
-[native-browser-pipeline.md](native-browser-pipeline.md) and the
-`browser-native-wip` branch.
+The active route is the [native browser pipeline](native-browser-pipeline.md).
 
 ## Setup
 

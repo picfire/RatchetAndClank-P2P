@@ -35,11 +35,60 @@ const OCCLUSION_TABLE = 0x173D00;
 export const VELDIN_CAMERA = Object.freeze({ viewBlock: 0x166C80, screenBlock: 0x16CA40, g: 0x160BE0, b: 0x160BF0 });
 // The level's moby table: [D_L00_0015FFD8, D_L00_0015FFDC), 0x100-byte records.
 export const VELDIN_MOBYS = Object.freeze({ begin: 0x15FFD8, end: 0x15FFDC, stride: 0x100 });
+// Where a world's game state is: the camera blocks, the moby table, occl_visibility and the gadget
+// class tables (class_resource_ids, compressed_class_resources, class_material_maps). A level
+// program keeps the executable's data at its own addresses (exe-data-map.py); the boot program,
+// which runs the title screen, at the executable's.
+export const VELDIN_ADDRESSES = Object.freeze({ camera: VELDIN_CAMERA, mobys: VELDIN_MOBYS, occlusion: OCCLUSION_TABLE,
+  classResources: { ids: 0x1AFBC0, streams: 0x1AFC20, materials: 0x1AFCE0 } });
+export const BOOT_ADDRESSES = Object.freeze({
+  camera: Object.freeze({ viewBlock: 0x186F40, screenBlock: 0x18CD00, g: 0x160B20, b: 0x160B30 }),
+  mobys: Object.freeze({ begin: 0x15FF18, end: 0x15FF1C, stride: 0x100 }), occlusion: 0x193FC0, classResources: null });
 const NEAR = 0.01, FAR = 400;
 
-function texture(image) {
-  const t = new THREE.DataTexture(image.rgba, image.width, image.height, THREE.RGBAFormat);
-  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+// Cut-out texels carry no useful colour (mostly black), which filtering would draw as a dark or
+// ragged line along every leaf and cable: they take the colour of the solid texels beside them.
+const CUT_OUT = 26; // alpha the material's alphaTest (0.1) rejects
+export function spreadEdgeColour({ rgba, width, height }) {
+  let source = rgba;
+  for (let pass = 0; pass < 2; pass++) {
+    const out = source.slice();
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const at = (y * width + x) * 4;
+        if (rgba[at + 3] >= CUT_OUT) continue;
+        let r = 0, g = 0, b = 0, n = 0;
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            const nx = x + dx, ny = y + dy;
+            if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+            const from = (ny * width + nx) * 4;
+            if (rgba[from + 3] < CUT_OUT && source === rgba) continue;
+            if (source !== rgba && source[from] === rgba[from] && source[from + 1] === rgba[from + 1] && source[from + 2] === rgba[from + 2] && rgba[from + 3] < CUT_OUT) continue;
+            r += source[from]; g += source[from + 1]; b += source[from + 2]; n++;
+          }
+        }
+        if (n) { out[at] = r / n; out[at + 1] = g / n; out[at + 2] = b / n; }
+      }
+    }
+    source = out;
+  }
+  return source;
+}
+
+// Whether a part's coordinates stay on the texture along each axis. Then its border must not be
+// filtered with the opposite side (a cut-out there would eat the part's edge).
+export function clampedAxes(uvs) {
+  const inside = [true, true];
+  for (let i = 0; i < uvs.length; i++) if (uvs[i] < -0.01 || uvs[i] > 1.01) inside[i & 1] = false;
+  return inside;
+}
+
+function texture(image, [clampS, clampT]) {
+  image.edges ??= image.rgba.some((value, i) => (i & 3) === 3 && value < CUT_OUT) ? spreadEdgeColour(image) : image.rgba;
+  const t = new THREE.DataTexture(image.edges, image.width, image.height, THREE.RGBAFormat);
+  t.wrapS = clampS ? THREE.ClampToEdgeWrapping : THREE.RepeatWrapping;
+  t.wrapT = clampT ? THREE.ClampToEdgeWrapping : THREE.RepeatWrapping;
   t.magFilter = THREE.LinearFilter;
   t.minFilter = THREE.LinearMipmapLinearFilter;
   t.generateMipmaps = true;
@@ -62,14 +111,34 @@ export class WorldRenderer {
     return world;
   }
 
+  // The title screen's scene (title-planet.mjs: the planet and its placements), for the boot
+  // program's addresses.
+  static fromTitle(planet, canvas = null) {
+    const world = new WorldRenderer(512, 416, canvas, BOOT_ADDRESSES);
+    world.addTerrain(planet);
+    world.planet = planet;
+    world.mobyImages = readMobyTextures(planet);
+    world.addScenery(readTieClasses(planet, []), readTieInstances(planet.gameplay), readTieTextures(planet));
+    world.addScenery(readShrubClasses(planet, []), readShrubInstances(planet.gameplay), readShrubTextures(planet));
+    return world;
+  }
+
+  // Releases the GPU resources; the display canvas is left to the next world.
+  dispose() {
+    this.scene.traverse((o) => { o.geometry?.dispose(); (Array.isArray(o.material) ? o.material : [o.material]).forEach((m) => { m?.map?.dispose(); m?.dispose(); }); });
+    this.target.dispose(); this.depthTarget?.dispose(); this.packTarget?.dispose();
+    this.renderer.dispose();
+  }
+
   // width x height: the GS frame the projection maps to (512 x 416). With a display canvas the world
   // is drawn there at that canvas's own size (the page's resolution, antialiased); without one it
   // is drawn off screen at the GS size for render() to return.
-  constructor(width, height, displayCanvas = null) {
+  constructor(width, height, displayCanvas = null, addresses = VELDIN_ADDRESSES) {
     this.width = width; this.height = height;
+    this.at = addresses;
     this.display = displayCanvas;
     const canvas = displayCanvas ?? (typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(width, height) : document.createElement('canvas'));
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: !!displayCanvas, alpha: true, premultipliedAlpha: false });
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: !!displayCanvas, alpha: true, premultipliedAlpha: true }); // antialiased edges are blended with the clear colour, so they come out premultiplied
     this.renderer.outputColorSpace = THREE.LinearSRGBColorSpace; // GS values out as they are
     this.renderer.setClearColor(0x000000, 0);
     this.target = new THREE.WebGLRenderTarget(width, height, { depthBuffer: true });
@@ -80,8 +149,8 @@ export class WorldRenderer {
     this.triangles = 0;
   }
 
-  material(image, vertexColors = false) {
-    return new THREE.MeshBasicMaterial({ map: texture(image), vertexColors, side: THREE.DoubleSide, alphaTest: 0.1 });
+  material(image, uvs, vertexColors = false) {
+    return new THREE.MeshBasicMaterial({ map: texture(image, clampedAxes(uvs)), vertexColors, side: THREE.DoubleSide, alphaTest: 0.1 });
   }
 
   addTerrain(planet) {
@@ -94,7 +163,7 @@ export class WorldRenderer {
       geometry.setAttribute('position', new THREE.BufferAttribute(batch.positions, 3));
       geometry.setAttribute('color', new THREE.BufferAttribute(batch.colours, 3));
       geometry.setAttribute('uv', new THREE.BufferAttribute(batch.uvs, 2));
-      const mesh = new THREE.Mesh(geometry, this.material(image, true));
+      const mesh = new THREE.Mesh(geometry, this.material(image, batch.uvs, true));
       mesh.frustumCulled = false;
       this.scene.add(mesh);
       this.triangles += batch.positions.length / 9;
@@ -117,19 +186,23 @@ export class WorldRenderer {
       for (const batch of sceneryClass.batches) {
         const image = images[batch.texture];
         if (!image) continue;
-        if (!materials.has(batch.texture)) materials.set(batch.texture, this.material(image));
+        const key = `${batch.texture}:${clampedAxes(batch.uvs)}`;
+        if (!materials.has(key)) materials.set(key, this.material(image, batch.uvs));
         const geometry = new THREE.BufferGeometry();
         geometry.setAttribute('position', new THREE.BufferAttribute(batch.positions, 3));
         geometry.setAttribute('uv', new THREE.BufferAttribute(batch.uvs, 2));
-        const mesh = new THREE.InstancedMesh(geometry, materials.get(batch.texture), placed.length);
+        const mesh = new THREE.InstancedMesh(geometry, materials.get(key), placed.length);
         placed.forEach((instance, index) => {
           matrix.fromArray(instance.matrix);
           matrix.elements[3] = matrix.elements[7] = matrix.elements[11] = 0;
           matrix.elements[15] = 1;
           scale.makeScale(sceneryClass.scale, sceneryClass.scale, sceneryClass.scale);
           mesh.setMatrixAt(index, matrix.multiply(scale));
+          // A shrub's placement tint (shrub-geometry.mjs): the GS modulates by it, 0x80 = x1.0.
+          if (instance.tint) mesh.setColorAt(index, new THREE.Color(...instance.tint.map((c) => c / 128)));
         });
         mesh.instanceMatrix.needsUpdate = true;
+        if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
         mesh.frustumCulled = false;
         this.scene.add(mesh);
         this.triangles += batch.positions.length / 9 * placed.length;
@@ -154,13 +227,13 @@ export class WorldRenderer {
     // (moby_proc 0x212518; dead mobys are 0xFE and skipped). The pointer at VELDIN_MOBYS.end only
     // covers the mobys placed with the level: those created later (the wrench in the hero's
     // hand, thrown bombs, spawned enemies) come after it.
-    const begin = view.getUint32(VELDIN_MOBYS.begin, true);
+    const begin = view.getUint32(this.at.mobys.begin, true);
     if (!begin) return;
     const end = begin + 0x100 * 2048;
     const seen = new Set();
     // Why the hero (class 0) is or is not drawn this frame, for the page's reports.
     this.heroStatus = 'not in the moby table';
-    for (let m = begin; m < end; m += VELDIN_MOBYS.stride) {
+    for (let m = begin; m < end; m += this.at.mobys.stride) {
       if (view.getUint8(m + 0x20) === 0xFF) break;
       // The gameplay hero is the first class-0 moby (slot 0); cutscenes add their own copy later.
       const hero = m === begin && view.getInt16(m + 0xA6, true) === 0;
@@ -173,7 +246,7 @@ export class WorldRenderer {
       // the camera's current zone (D_00193FC0, level 0 0x173d00, built by update_occlusion).
       const flags = view.getUint16(m + 0x34, true);
       if (flags & 0x81) { if (hero) this.heroStatus = `hidden by the game (flags 0x${flags.toString(16)})`; continue; }
-      if ((view.getUint8(OCCLUSION_TABLE + (view.getUint8(m + 0x37) & 127)) & view.getUint8(m + 0x36)) === 0) {
+      if ((view.getUint8(this.at.occlusion + (view.getUint8(m + 0x37) & 127)) & view.getUint8(m + 0x36)) === 0) {
         if (hero) this.heroStatus = 'occluded by the game';
         continue;
       }
@@ -230,16 +303,17 @@ export class WorldRenderer {
     // select_world_object_resource_tables decompresses and prepare_resident_class_render_data
     // then patches in place (addresses, GS texture registers). The decompressed copy is the file
     // form, and its 16-byte material map stands for the level header's texture list.
-    if (this.decompressCopy) {
+    const tables = this.at.classResources;
+    if (this.decompressCopy && tables) {
       for (let i = 0; i < 0x18; i++) {
-        if (view.getInt32(0x1AFBC0 + 4 * i, true) !== classId) continue;
-        const data = this.decompressCopy(view.getUint32(0x1AFC20 + 4 * i, true));
+        if (view.getInt32(tables.ids + 4 * i, true) !== classId) continue;
+        const data = this.decompressCopy(view.getUint32(tables.streams + 4 * i, true));
         if (!data) break;
         const PAD = 16, core = new Uint8Array(PAD + data.length);
         core.set(data, PAD);
         const header = new Uint8Array(64), hv = new DataView(header.buffer);
         hv.setUint32(24, 1, true); hv.setUint32(28, 32, true); hv.setUint32(32, PAD, true); hv.setUint32(36, classId, true);
-        header.set(new Uint8Array(view.buffer, view.byteOffset + 0x1AFCE0 + 16 * i, 16), 48);
+        header.set(new Uint8Array(view.buffer, view.byteOffset + tables.materials + 16 * i, 16), 48);
         return { ...this.planet, header, core };
       }
     }
@@ -295,16 +369,14 @@ export class WorldRenderer {
     group.matrixAutoUpdate = false;
     let bones = null, skeleton = null;
     if (cls.rig) {
-      bones = Array.from({ length: cls.rig.jointCount }, (_, j) => { const b = new THREE.Bone(); b.position.fromArray(cls.rig.bindPositions, j * 3); return b; });
-      for (let j = 1; j < bones.length; j++) bones[cls.rig.parents[j]].add(bones[j]);
-      bones[0].updateMatrixWorld(true);
-      skeleton = new THREE.Skeleton(bones);
-      skeleton.calculateInverses();
+      bones = Array.from({ length: cls.rig.jointCount }, () => new THREE.Bone());
+      skeleton = new THREE.Skeleton(bones, bones.map((_, j) => new THREE.Matrix4().fromArray(cls.rig.inverseBinds, j * 16)));
       for (const b of bones) { b.matrixAutoUpdate = false; b.matrixWorldAutoUpdate = false; }
     }
     for (const batch of cls.batches) {
       const textureIndex = cls.model.textures[batch.material];
-      if (!cls.materials.has(textureIndex)) cls.materials.set(textureIndex, this.material(this.mobyImages[textureIndex]));
+      const key = `${textureIndex}:${clampedAxes(batch.uvs)}`;
+      if (!cls.materials.has(key)) cls.materials.set(key, this.material(this.mobyImages[textureIndex], batch.uvs));
       const geometry = new THREE.BufferGeometry();
       geometry.setAttribute('position', new THREE.BufferAttribute(batch.positions, 3));
       geometry.setAttribute('uv', new THREE.BufferAttribute(batch.uvs, 2));
@@ -312,11 +384,11 @@ export class WorldRenderer {
       if (skeleton) {
         geometry.setAttribute('skinIndex', new THREE.BufferAttribute(batch.joints, 4));
         geometry.setAttribute('skinWeight', new THREE.BufferAttribute(batch.weights, 4));
-        mesh = new THREE.SkinnedMesh(geometry, cls.materials.get(textureIndex));
+        mesh = new THREE.SkinnedMesh(geometry, cls.materials.get(key));
         mesh.bind(skeleton, new THREE.Matrix4());
         mesh.matrixAutoUpdate = false;
       } else {
-        mesh = new THREE.Mesh(geometry, cls.materials.get(textureIndex));
+        mesh = new THREE.Mesh(geometry, cls.materials.get(key));
       }
       mesh.frustumCulled = false;
       group.add(mesh);
@@ -325,7 +397,7 @@ export class WorldRenderer {
   }
 
   // The clip matrix for the game's current camera (see the header). view: DataView of EE memory.
-  updateCamera(view, xyoffset, at = VELDIN_CAMERA) {
+  updateCamera(view, xyoffset, at = this.at.camera) {
     const f = (address) => view.getFloat32(address, true);
     const V = Array.from({ length: 16 }, (_, i) => f(at.viewBlock + 0x40 + 4 * i));
     const c = [0, 1, 2].map((i) => f(at.viewBlock + 0x140 + 4 * i));
@@ -353,19 +425,20 @@ export class WorldRenderer {
   // modulo 2^24 by the Z24 buffer. The view's z column is a multiple Kz of its w column, so
   // v.z = Kz (v.w - V15) + V14 and z = B Kz + offset.z + B (V14 - Kz V15) / v.w: affine in 1 / v.w,
   // as WebGL's depth d = (zA + 1) / 2 + zB / (2 v.w) is. Each pixel's GS depth follows from d.
-  gsDepth(view, at = VELDIN_CAMERA) {
+  gsDepth(view, at = this.at.camera) {
     if (!this.depthTarget) {
       this.depthTarget = new THREE.WebGLRenderTarget(this.width, this.height, { depthBuffer: true });
       this.depthTarget.depthTexture = new THREE.DepthTexture(this.width, this.height, THREE.UnsignedIntType);
       this.packTarget = new THREE.WebGLRenderTarget(this.width, this.height, { depthBuffer: false });
       this.packMaterial = new THREE.ShaderMaterial({
-        uniforms: { depth: { value: this.depthTarget.depthTexture } },
+        uniforms: { depth: { value: this.depthTarget.depthTexture }, toGs: { value: new THREE.Vector4() } },
         vertexShader: 'varying vec2 at; void main() { at = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
-        fragmentShader: `precision highp float; uniform sampler2D depth; varying vec2 at;
+        fragmentShader: `precision highp float; uniform sampler2D depth; uniform vec4 toGs; varying vec2 at;
           void main() {
             float d = texture2D(depth, at).x;
             if (d >= 1.0) { gl_FragColor = vec4(0.0); return; }
-            float n = floor(d * 16777215.0 + 0.5);
+            // d -> 1 / v.w -> the GS depth (above), kept modulo 2^24.
+            float n = mod(floor(toGs.x + toGs.y * (2.0 * d - 1.0 - toGs.z) / toGs.w + 0.5), 16777216.0);
             float hi = floor(n / 65536.0), mid = floor((n - hi * 65536.0) / 256.0), lo = n - hi * 65536.0 - mid * 256.0;
             gl_FragColor = vec4(lo / 255.0, mid / 255.0, hi / 255.0, 1.0);
           }`,
@@ -374,15 +447,16 @@ export class WorldRenderer {
       const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.packMaterial);
       quad.frustumCulled = false; // a full-screen pass; the game's camera would cull it
       this.packScene.add(quad);
-      this.depthPixels = new Uint8Array(this.width * this.height * 4);
     }
     // Rendered now, read back asynchronously (a synchronous readPixels waits for the whole GPU
     // frame); the depth returned is the last one that has arrived, at most a frame or two old,
     // converted with the camera it was rendered with.
     const f = (address) => view.getFloat32(address, true);
     const V = Array.from({ length: 16 }, (_, i) => f(at.viewBlock + 0x40 + 4 * i));
-    const camera = { V, B: f(at.b), oz: f(at.screenBlock + 0x1A8) };
     if (!this.depthPending) {
+      const B = f(at.b), Kz = (V[2] * V[3] + V[6] * V[7] + V[10] * V[11]) / (V[3] * V[3] + V[7] * V[7] + V[11] * V[11]);
+      this.packMaterial.uniforms.toGs.value.set(B * Kz + f(at.screenBlock + 0x1A8), B * (V[14] - Kz * V[15]),
+        (FAR + NEAR) / (FAR - NEAR), (2 * FAR * NEAR) / (FAR - NEAR));
       this.renderer.setRenderTarget(this.depthTarget);
       this.renderer.clear();
       this.renderer.render(this.scene, this.camera);
@@ -391,30 +465,12 @@ export class WorldRenderer {
       this.renderer.setRenderTarget(null);
       const buffer = new Uint8Array(this.width * this.height * 4);
       this.depthPending = this.renderer.readRenderTargetPixelsAsync(this.packTarget, 0, 0, this.width, this.height, buffer)
-        .then(() => { this.depthReady = { buffer, camera }; this.depthPending = null; }, () => { this.depthPending = null; });
+        .then(() => { this.depthReady = buffer; this.depthPending = null; }, () => { this.depthPending = null; });
     }
     if (!this.depthReady) return null;
     const ready = this.depthReady;
     this.depthReady = null;
-    this.depthPixels = ready.buffer;
-    return this.convertDepth(ready.camera);
-  }
-
-  convertDepth({ V, B, oz }) {
-    const px = this.depthPixels;
-    const zc = [V[2], V[6], V[10]], wc = [V[3], V[7], V[11]];
-    const Kz = (zc[0] * wc[0] + zc[1] * wc[1] + zc[2] * wc[2]) / (wc[0] * wc[0] + wc[1] * wc[1] + wc[2] * wc[2]);
-    const C0 = B * Kz + oz, C1 = B * (V[14] - Kz * V[15]);
-    const zA = (FAR + NEAR) / (FAR - NEAR), zB = (2 * FAR * NEAR) / (FAR - NEAR);
-    for (let i = 0; i < px.length; i += 4) {
-      if (!px[i + 3]) continue;
-      const d = (px[i] | px[i + 1] << 8 | px[i + 2] << 16) / 16777215;
-      const inverseW = (2 * d - 1 - zA) / zB;
-      let z = Math.round(C0 + C1 * inverseW) % 16777216;
-      if (z < 0) z += 16777216;
-      px[i] = z & 255; px[i + 1] = (z >> 8) & 255; px[i + 2] = (z >> 16) & 255;
-    }
-    return px;
+    return ready;
   }
 
   // Draws the world for the game's current camera; returns RGBA rows bottom-up.

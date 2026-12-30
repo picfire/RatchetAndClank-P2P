@@ -172,6 +172,9 @@ export function readShrubInstances(gameplay) {
     const record = table + 16 + index * 0x70;
     const matrix = new Float32Array(16);
     for (let element = 0; element < 16; element += 1) matrix[element] = view.getFloat32(record + 0x10 + element * 4, true);
-    return { classId: view.getInt32(record, true), matrix };
+    // The placement's tint (initialize_level_render_state: three words after the matrix, packed
+    // into the shrub's GS colour; 0x80 is x1.0 under the GS's modulate).
+    const tint = [0, 4, 8].map((offset) => view.getInt32(record + 0x50 + offset, true));
+    return { classId: view.getInt32(record, true), matrix, tint };
   });
 }
