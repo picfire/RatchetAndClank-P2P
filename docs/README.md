@@ -1,11 +1,8 @@
 # Docs
 
-This fork targets a native WebAssembly browser port of Ratchet & Clank, then
-two-player P2P co-op. **Roughly 25% complete as of 2026-11-04**, a provisional
-estimate of the full goal, not a measured code or decompilation percentage.
-Veldin and animated Ratchet render with movement, jumping, and static collision;
-full gameplay and co-op are not ready. See the
-[native browser pipeline](build/native-browser-pipeline.md) for evidence and gaps.
+This fork runs Ratchet & Clank in the browser by compiling the recovered C to
+WebAssembly, with two-player P2P co-op as the later goal. What works and what is
+open: [native browser pipeline](build/native-browser-pipeline.md).
 
 Three folders: `build/` (setup, building, progress), `contributing/` (how to
 clean up C) and `game/` (notes on how parts of the game work).
@@ -16,6 +13,9 @@ Start with [build/building.md](build/building.md), then
 | Page                                                                     | Read it when                                   |
 | :----------------------------------------------------------------------- | :--------------------------------------------- |
 | [build/building.md](build/building.md)                                   | setting up the toolchain, `make` targets       |
+| [build/native-browser-pipeline.md](build/native-browser-pipeline.md)     | building or changing the browser game          |
+| [build/browser-port-history.md](build/browser-port-history.md)           | looking up how the browser port got here       |
+| [build/browser-mission-catalog.md](build/browser-mission-catalog.md)     | the mission labels on the disc                 |
 | [build/overlays.md](build/overlays.md)                                   | working on level code                          |
 | [build/progress.md](build/progress.md)                                   | what C_EXACT, C_FUZZY and the map count        |
 | [contributing/code-cleanup.md](contributing/code-cleanup.md)             | naming, structs, data, moving files            |
